@@ -126,6 +126,32 @@ ROLLOUT_MAX_NUM_BATCHED_TOKENS=${ROLLOUT_MAX_NUM_BATCHED_TOKENS:-65536}
 mkdir -p "${LOG_ROOT}" "${CHECKPOINT_DIR}" "${OUTPUTS_DIR}/validation_log"
 
 VLLM_ENGINE_OVERRIDES=()
+DIRECT_OPD_OVERRIDES=()
+if [ "${DIRECT_OPD_PRINT_SETTINGS:-False}" = "True" ]; then
+  DIRECT_OPD_OVERRIDES+=(+direct_opd_print_settings=True)
+  MANAGE_RAY=False
+fi
+if [ -n "${DIRECT_OPD_PILOT_CONFIG:-}" ]; then
+  DIRECT_OPD_OVERRIDES+=(+direct_opd_pilot_config="${DIRECT_OPD_PILOT_CONFIG}")
+  if [ -z "${DIRECT_OPD_TRAINING_ARM:-}" ]; then
+    DIRECT_OPD_OVERRIDES+=(trainer.resume_mode=disable)
+  fi
+fi
+if [ -n "${DIRECT_OPD_TRAINING_ARM:-}" ]; then
+  DIRECT_OPD_OVERRIDES+=(+direct_opd_training_arm="${DIRECT_OPD_TRAINING_ARM}")
+fi
+if [ "${DIRECT_OPD_EVAL:-False}" = "True" ]; then
+  DIRECT_OPD_OVERRIDES+=(+direct_opd_eval=True +direct_opd_eval_split="${EVALUATION_SPLIT:-}"
+    +direct_opd_eval_manifest="${EVALUATION_MANIFEST:-}" +direct_opd_eval_manifest_sha256="${EVALUATION_MANIFEST_SHA256:-}"
+    trainer.resume_mode=disable)
+  if [ -n "${EVALUATION_FROZEN_CHECKPOINT:-}" ]; then
+    DIRECT_OPD_OVERRIDES+=(+direct_opd_eval_frozen_checkpoint="$EVALUATION_FROZEN_CHECKPOINT"
+      +direct_opd_eval_frozen_checkpoint_sha256="${EVALUATION_FROZEN_CHECKPOINT_SHA256:-}")
+  fi
+fi
+if [ -n "${ROLLOUT_SEED:-}" ]; then
+  DIRECT_OPD_OVERRIDES+=(++actor_rollout_ref.rollout.seed="${ROLLOUT_SEED}")
+fi
 if [ -n "${VLLM_USE_INDUCTOR}" ]; then
   VLLM_ENGINE_OVERRIDES+=(+actor_rollout_ref.rollout.engine_kwargs.vllm.compilation_config.use_inductor="${VLLM_USE_INDUCTOR}")
 fi
@@ -257,6 +283,7 @@ set +e
   trainer.default_local_dir="${CHECKPOINT_DIR}" \
   trainer.is_plot="${IS_PLOT}" \
   "${VLLM_ENGINE_OVERRIDES[@]}" \
+  "${DIRECT_OPD_OVERRIDES[@]}" \
   2>&1 | tee -a "${TRAIN_LOG}"
 STATUS=${PIPESTATUS[0]}
 set -e

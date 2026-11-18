@@ -39,6 +39,36 @@ def main(config):
     Args:
         config_dict: Hydra configuration dictionary containing training parameters.
     """
+    if config.get("direct_opd_print_settings", False):
+        import json
+        from pathlib import Path
+
+        from verl.utils import hf_processor, hf_tokenizer
+        from verl.workers.reward_model.direct_opd_admission import (
+            require_baseline_runtime,
+            training_domain_sha256,
+            training_settings,
+        )
+
+        require_baseline_runtime(config)
+        model = Path(config.actor_rollout_ref.model.path)
+        paths = config.data.train_files
+        paths = [paths] if isinstance(paths, str) else paths
+        if not model.is_dir() or not all(Path(path).is_file() for path in paths):
+            raise ValueError("Printing Direct-OPD settings requires local Student tokenizer and training parquet")
+        tokenizer = hf_tokenizer(str(model), trust_remote_code=False, local_files_only=True)
+        processor = hf_processor(str(model), trust_remote_code=False, local_files_only=True, use_fast=True)
+        dataset = create_rl_dataset(
+            paths, config.data, tokenizer, processor, is_train=True,
+            max_samples=config.data.get("train_max_samples", -1),
+        )
+        sampler = create_rl_sampler(config.data, dataset)
+        batch_size = config.data.get("gen_batch_size", config.data.train_batch_size)
+        print(json.dumps({
+            "training_settings": training_settings(config),
+            "training_domain_sha256": training_domain_sha256(dataset, sampler, batch_size),
+        }, sort_keys=True))
+        return
     run_ppo(config)
 
 
@@ -292,7 +322,8 @@ class TaskRunner:
         reward_fn = load_reward_manager(
             config, tokenizer, num_examine=0, **config.reward_model.get("reward_kwargs", {})
         )
-        val_reward_fn = load_reward_manager(
+        pilot_only = config.get("direct_opd_pilot_config") and not config.get("direct_opd_training_arm")
+        val_reward_fn = None if pilot_only else load_reward_manager(
             config, tokenizer, num_examine=1, **config.reward_model.get("reward_kwargs", {})
         )
 
@@ -301,15 +332,20 @@ class TaskRunner:
         from verl.utils.dataset.rl_dataset import collate_fn
 
         # Create training and validation datasets.
-        train_dataset = create_rl_dataset(
-            config.data.train_files,
-            config.data,
-            tokenizer,
-            processor,
-            is_train=True,
-            max_samples=config.data.get("train_max_samples", -1),
-        )
-        val_dataset = create_rl_dataset(
+        val_only = config.trainer.get("val_only", False)
+        train_dataset = None
+        train_sampler = None
+        if not val_only:
+            train_dataset = create_rl_dataset(
+                config.data.train_files,
+                config.data,
+                tokenizer,
+                processor,
+                is_train=True,
+                max_samples=config.data.get("train_max_samples", -1),
+            )
+            train_sampler = create_rl_sampler(config.data, train_dataset)
+        val_dataset = None if pilot_only or config.get("direct_opd_eval") else create_rl_dataset(
             config.data.val_files,
             config.data,
             tokenizer,
@@ -317,7 +353,6 @@ class TaskRunner:
             is_train=False,
             max_samples=config.data.get("val_max_samples", -1),
         )
-        train_sampler = create_rl_sampler(config.data, train_dataset)
 
         # Initialize the PPO trainer.
         trainer = RayPPOTrainer(

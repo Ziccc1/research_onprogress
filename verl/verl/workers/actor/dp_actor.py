@@ -1079,7 +1079,7 @@ class DataParallelPPOActor(BasePPOActor):
             }
         )
 
-    def _optimizer_step(self):
+    def _optimizer_step(self, *, dense_commit=False):
         assert self.config.grad_clip is not None
 
         if isinstance(self.actor_module, FSDP):
@@ -1091,6 +1091,11 @@ class DataParallelPPOActor(BasePPOActor):
 
         if isinstance(grad_norm, DTensor):
             grad_norm = grad_norm.full_tensor()
+
+        if dense_commit:
+            from verl.workers.reward_model.direct_opd_update import require_collective_finite_gradient
+
+            require_collective_finite_gradient(grad_norm, group=torch.distributed.group.WORLD)
 
         # if grad_norm is not finite, skip the update
         if not torch.isfinite(grad_norm):
@@ -1560,7 +1565,7 @@ class DataParallelPPOActor(BasePPOActor):
                     micro_batch_metrics["actor/pg_loss"] = pg_loss.detach().item() * loss_scale_factor
                     append_to_dict(metrics, micro_batch_metrics)
 
-                grad_norm = self._optimizer_step()
+                grad_norm = self._optimizer_step(dense_commit="dense_update_token" in data.meta_info)
                 mini_batch_metrics = {"actor/grad_norm": grad_norm.detach().item()}
                 append_to_dict(metrics, mini_batch_metrics)
         self.actor_optimizer.zero_grad()

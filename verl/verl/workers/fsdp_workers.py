@@ -158,6 +158,25 @@ def get_vl_model_vision_tower(vl_model_instance):
     return None
 
 
+def _verified_model_load_stage(action):
+    from verl.workers.reward_model.direct_opd_update import RecoveryRequired, require_collective_finite_gradient
+
+    error = None
+    result = None
+    try:
+        result = action()
+    except Exception as exc:
+        error = exc
+    readiness = torch.tensor(0.0 if error is None else float("nan"), device=get_device_id())
+    try:
+        require_collective_finite_gradient(readiness, group=dist.group.WORLD)
+    except RecoveryRequired as exc:
+        raise RecoveryRequired("Direct-OPD model load rejected by at least one rank") from (error or exc)
+    if error is not None:
+        raise error
+    return result
+
+
 class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     """
     This worker can be instantiated as a standalone actor or a standalone rollout or a standalone reference policy
@@ -306,6 +325,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         use_liger=False,
         role="actor",
         enable_activation_offload=False,
+        direct_opd_student=None,
     ):
         from torch.distributed.fsdp import CPUOffload, MixedPrecision
         from transformers import (
@@ -323,6 +343,17 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
         log_gpu_memory_usage(f"Before init {role} from HF AutoModel", logger=logger)
         local_path = model_path
+        loading_kwargs = {}
+        if direct_opd_student is not None:
+            from verl.workers.reward_model.direct_opd_admission import (
+                student_load_receipt,
+                verify_student_load_directory,
+            )
+
+            snapshot_hash = _verified_model_load_stage(
+                lambda: verify_student_load_directory(local_path, direct_opd_student)
+            )
+            loading_kwargs = {"output_loading_info": True, "local_files_only": True}
 
         # note that we have to create model in fp32. Otherwise, the optimizer is in bf16, which is incorrect
         # TODO(zhangchi.usc1992): 1. support create from random initialized model. 2. Support init with FSDP directly
@@ -401,13 +432,27 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 else:
                     actor_module_class = AutoModel
 
-            actor_module = actor_module_class.from_pretrained(
-                pretrained_model_name_or_path=local_path,
-                torch_dtype=torch_dtype,
-                config=actor_model_config,
-                trust_remote_code=trust_remote_code,
-                attn_implementation=attn_implementation,
-            )
+            def load_pretrained():
+                return actor_module_class.from_pretrained(
+                    pretrained_model_name_or_path=local_path,
+                    torch_dtype=torch_dtype,
+                    config=actor_model_config,
+                    trust_remote_code=trust_remote_code,
+                    attn_implementation=attn_implementation,
+                    **loading_kwargs,
+                )
+
+            if direct_opd_student is None:
+                actor_module = load_pretrained()
+            else:
+                def load_verified():
+                    module, loading_info = load_pretrained()
+                    receipt = student_load_receipt(
+                        self.rank, snapshot_hash, self.tokenizer, module.config, loading_info
+                    )
+                    return module, receipt
+
+                actor_module, self._direct_opd_student_receipt = _verified_model_load_stage(load_verified)
 
             # Apply Liger kernel to the model if use_liger is set to True
             if use_liger:
@@ -777,7 +822,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         get_torch_device().set_rng_state(self.torch_random_states)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
-    def init_model(self):
+    def init_model(self, direct_opd_student=None):
         from verl.workers.actor import DataParallelPPOActor
 
         # This is used to import external_lib into the huggingface systems
@@ -815,6 +860,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 use_liger=self.config.model.get("use_liger", False),
                 role="actor",
                 enable_activation_offload=self.config.model.get("enable_activation_offload", False),
+                direct_opd_student=direct_opd_student,
             )
 
             # get the original unwrapped module
@@ -857,6 +903,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 trust_remote_code=self.config.model.get("trust_remote_code", False),
                 use_liger=self.config.model.get("use_liger", False),
                 role="ref",
+                direct_opd_student=direct_opd_student,
             )[0]
             OmegaConf.set_struct(self.config.ref, True)
             with open_dict(self.config.ref):
@@ -886,6 +933,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 processing_class=self.processor if self.processor is not None else self.tokenizer,
                 checkpoint_config=checkpoint_contents,
             )
+        if direct_opd_student is not None:
+            return self._direct_opd_student_receipt
 
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="actor"))
     @DistProfiler.annotate(color="red", role="actor_update")
@@ -931,6 +980,76 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             log_gpu_memory_usage("After offload actor optimizer during update_actor", logger=logger)
 
         return output
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL, blocking=False)
+    def prepare_dense_update(self, update_id, digest, payloads):
+        from verl.workers.reward_model.direct_opd_update import Vote
+
+        commit = (
+            self._is_actor and len(payloads) == self.world_size
+            and getattr(self, "_dense_pending", None) is None
+        )
+        if commit:
+            self._dense_pending = (update_id, digest, payloads[self.rank])
+        return Vote(update_id, digest, str(self.rank), commit)
+
+    @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="actor"), blocking=False)
+    def apply_dense_update(self, data: DataProto):
+        from verl.workers.reward_model.direct_opd_update import (
+            actor_payload_digest, require_collective_finite_gradient,
+        )
+
+        pending = getattr(self, "_dense_pending", None)
+        token = None
+        ready = False
+        try:
+            token = data.meta_info.get("dense_update_token")
+            rewards = data.batch["rm_scores"]
+            advantages = data.batch["advantages"]
+            ready = (
+                pending is not None and token == pending[:2]
+                and rewards.shape == advantages.shape == data.batch["student_top_k_ids"].shape
+                and not rewards.requires_grad and not advantages.requires_grad
+                and torch.isfinite(rewards).all().item() and torch.isfinite(advantages).all().item()
+                and actor_payload_digest(data) == pending[2]
+            )
+        except (AttributeError, KeyError, TypeError, ValueError, RuntimeError, IndexError):
+            # A bad payload still participates in the readiness collective.
+            pass
+        readiness = torch.tensor(0.0 if ready else float("nan"), device=get_device_id())
+        require_collective_finite_gradient(readiness, group=dist.group.WORLD)
+        result = self.update_actor(data)
+        self._dense_applied = token
+        self._dense_pending = None
+        return result
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL, blocking=False)
+    def dense_update_receipt(self, update_id, digest):
+        from verl.workers.reward_model.direct_opd_update import ApplyReceipt
+
+        if getattr(self, "_dense_applied", None) != (update_id, digest):
+            raise RuntimeError("This Actor rank did not complete the committed update")
+        return ApplyReceipt(update_id, digest, str(self.rank))
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL, blocking=False)
+    def save_dense_checkpoint(self, local_path, step):
+        self.save_checkpoint(local_path, global_step=step)
+        path = os.path.join(local_path, f"dense_rollout_rng_world_size_{self.world_size}_rank_{self.rank}.pt")
+        torch.save(self.gen_random_states, path)
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL, blocking=False)
+    def load_dense_checkpoint(self, local_path):
+        self.load_checkpoint(local_path)
+        if local_path is None:
+            import random
+
+            seed = (int(self.config.rollout.seed) + self.rank) % (2**32)
+            random.seed(seed)
+            np.random.seed(seed)
+            torch.manual_seed(seed)
+            return
+        path = os.path.join(local_path, f"dense_rollout_rng_world_size_{self.world_size}_rank_{self.rank}.pt")
+        self.gen_random_states = torch.load(path, map_location="cpu", weights_only=True)
 
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="rollout"))
     @DistProfiler.annotate(color="red", role="rollout_generate")
@@ -1761,7 +1880,7 @@ class RewardModelWorker(Worker, DistProfilerExtension):
             self.config.micro_batch_size //= torch.distributed.get_world_size()
             self.config.micro_batch_size_per_gpu = self.config.micro_batch_size
 
-    def _build_model(self, config):
+    def _build_model(self, config, direct_opd_teacher=None):
         # the following line is necessary
         from torch.distributed.fsdp import CPUOffload
         from transformers import AutoConfig, AutoModelForCausalLM
@@ -1769,6 +1888,15 @@ class RewardModelWorker(Worker, DistProfilerExtension):
         use_shm = config.model.get("use_shm", False)
         # download the checkpoint from hdfs
         local_path = copy_to_local(config.model.path, use_shm=use_shm)
+        if direct_opd_teacher is not None:
+            from verl.workers.reward_model.direct_opd_admission import (
+                student_load_receipt,
+                verify_student_load_directory,
+            )
+
+            snapshot_hash = _verified_model_load_stage(
+                lambda: verify_student_load_directory(local_path, direct_opd_teacher)
+            )
 
         if self.config.model.input_tokenizer is None:
             self._do_switch_chat_template = False
@@ -1797,13 +1925,26 @@ class RewardModelWorker(Worker, DistProfilerExtension):
             warnings.simplefilter("ignore")
             model_config.classifier_dropout = 0.0
             model_config.hidden_dropout = "0"
-            reward_module = AutoModelForCausalLM.from_pretrained(
-                pretrained_model_name_or_path=local_path,
-                config=model_config,
-                torch_dtype=model_dtype,
-                attn_implementation="flash_attention_2",
-                trust_remote_code=trust_remote_code,
-            )
+            def load_model(**kwargs):
+                return AutoModelForCausalLM.from_pretrained(
+                    pretrained_model_name_or_path=local_path,
+                    config=model_config,
+                    torch_dtype=model_dtype,
+                    attn_implementation="flash_attention_2",
+                    trust_remote_code=trust_remote_code,
+                    **kwargs,
+                )
+
+            if direct_opd_teacher is None:
+                reward_module = load_model()
+            else:
+                def load_verified():
+                    tokenizer = hf_tokenizer(local_path, trust_remote_code=False)
+                    module, loading_info = load_model(output_loading_info=True, local_files_only=True)
+                    receipt = student_load_receipt(self.rank, snapshot_hash, tokenizer, module.config, loading_info)
+                    return module, receipt
+
+                reward_module, self._direct_opd_teacher_receipt = _verified_model_load_stage(load_verified)
 
             apply_monkey_patch(
                 model=reward_module,
@@ -1978,10 +2119,36 @@ class RewardModelWorker(Worker, DistProfilerExtension):
                 torch.cat(teacher_in_student_list, dim=0))
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
-    def init_model(self):
+    def init_model(self, direct_opd_teacher=None):
         # This is used to import external_lib into the huggingface systems
         import_external_libs(self.config.model.get("external_lib", None))
-        self.reward_module = self._build_model(config=self.config)
+        self.reward_module = self._build_model(config=self.config, direct_opd_teacher=direct_opd_teacher)
+        if direct_opd_teacher is not None:
+            return self._direct_opd_teacher_receipt
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL, blocking=False)
+    def score_direct_opd_states(self, plans, *, pair, revision, max_input_tokens, micro_batch_size):
+        """Each FSDP rank executes the same state microbatches and returns candidate scalars."""
+        from pathlib import Path
+
+        from verl.workers.reward_model.direct_opd_scoring import score_teacher_states
+
+        model_path = Path(self.config.model.path)
+        if (
+            not model_path.is_dir() or model_path.name != revision
+            or self.use_ulysses_sp or self.use_remove_padding or self.use_fused_kernels
+            or getattr(self, "_do_switch_chat_template", False)
+        ):
+            raise ValueError("Direct-OPD requires a pinned local model and plain Teacher forward")
+        if any(plan.pair != pair for plan in plans):
+            raise ValueError("Teacher Pair does not match the scoring plans")
+        self.reward_module.eval()
+        scores = score_teacher_states(
+            self.reward_module, plans, device=torch.device(get_device_name(), get_device_id()),
+            max_input_tokens=max_input_tokens, micro_batch_size=micro_batch_size,
+        )
+        return self.rank, revision, scores
+
 
     def _forward_micro_batch(
         self,

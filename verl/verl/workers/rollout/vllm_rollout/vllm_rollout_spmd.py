@@ -94,12 +94,42 @@ logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 
+def _response_mask_from_lengths(response, lengths, eos_token_id, dtype):
+    if len(lengths) != response.size(0) or any(length < 0 or length > response.size(1) for length in lengths):
+        raise ValueError("Returned token counts do not match the padded response")
+    lengths = torch.as_tensor(lengths, device=response.device).unsqueeze(-1)
+    generated = torch.arange(response.size(1), device=response.device) < lengths
+    through_eos = get_response_mask(response_id=response, eos_token=eos_token_id, dtype=dtype)
+    return through_eos * generated.to(dtype)
+
+
 def _derive_validation_request_seed(base_seed: int, sample_index: int) -> int:
     if isinstance(sample_index, (bool, np.bool_)) or not isinstance(sample_index, (int, np.integer)):
         raise TypeError("validation sample index must be an integer")
     if sample_index < 0:
         raise ValueError("validation sample index must be nonnegative")
     return (int(base_seed) + int(sample_index)) % (2**31)
+
+
+def _serialize_sampling_field(value):
+    from enum import Enum
+
+    if isinstance(value, Enum):
+        return value.value
+    if isinstance(value, (set, frozenset)):
+        return sorted(value)
+    raise TypeError(f"Unrecordable Pilot SamplingParams field: {type(value).__name__}")
+
+
+def _pilot_sampling_record(params):
+    import json
+
+    return json.dumps(
+        {name: getattr(params, name) for name in params.__struct_fields__ if name != "seed"},
+        sort_keys=True,
+        allow_nan=False,
+        default=_serialize_sampling_field,
+    )
 
 
 def _build_validation_sampling_params(
@@ -450,14 +480,36 @@ class vLLMRollout(BaseRollout):
 
         # users can customize different sampling_params at different run
         validation_sample_indices = non_tensor_batch.get("validation_sample_index")
-        if do_sample and is_validate and validation_sample_indices is not None:
+        dense_sampling = "dense_sampling_seed_offset" in prompts.meta_info
+        if dense_sampling and (not do_sample or is_validate or "dense_sample_index" not in non_tensor_batch):
+            raise ValueError("Dense rollout requires sampling and registered request indices")
+        if dense_sampling or (do_sample and is_validate and validation_sample_indices is not None):
+            sample_indices = non_tensor_batch["dense_sample_index"] if dense_sampling else validation_sample_indices
+            seed = self.validation_seed + prompts.meta_info.get("dense_sampling_seed_offset", 0)
             sampling_params = _build_validation_sampling_params(
                 sampling_params=self.sampling_params,
                 overrides=kwargs,
-                sample_indices=validation_sample_indices,
-                base_seed=self.validation_seed,
+                sample_indices=sample_indices,
+                base_seed=seed,
                 batch_size=batch_size,
             )
+            if dense_sampling and prompts.meta_info.get("direct_opd_pilot_request_evidence", False):
+                non_tensor_batch["dense_request_seed"] = np.asarray(
+                    [params.seed for params in sampling_params], dtype=np.int64
+                )
+                non_tensor_batch["dense_request_sampling"] = np.asarray(
+                    [_pilot_sampling_record(params) for params in sampling_params], dtype=object
+                )
+            elif not dense_sampling:
+                registered = prompts.meta_info.get("direct_opd_validation_request_seeds")
+                if registered is not None and any(
+                    index >= len(registered) or param.seed != registered[index]
+                    for index, param in zip(sample_indices, sampling_params, strict=True)
+                ):
+                    raise ValueError("vLLM request seeds differ from the registered evaluation schedule")
+                non_tensor_batch["validation_request_seed"] = np.asarray(
+                    [params.seed for params in sampling_params], dtype=np.int64
+                )
             outputs = self.inference_engine.generate(
                 prompts=vllm_inputs,
                 sampling_params=sampling_params,
@@ -477,17 +529,20 @@ class vLLMRollout(BaseRollout):
         # if n = 1: (bs, response_length) ; if n > 1: (bs * n, response_length)
 
         response = []
+        finish_reasons = []
         rollout_log_probs = []
         for output in outputs:
             for sample_id in range(len(output.outputs)):
                 response_ids = output.outputs[sample_id].token_ids
                 response.append(response_ids)
+                finish_reasons.append(output.outputs[sample_id].finish_reason)
                 if self.config.calculate_log_probs:
                     curr_log_prob = []
                     for i, logprob in enumerate(output.outputs[sample_id].logprobs):
                         curr_log_prob.append(logprob[response_ids[i]].logprob)
                     rollout_log_probs.append(curr_log_prob)
 
+        response_lengths = [len(ids) for ids in response]
         response = pad_2d_list_to_length(response, self.pad_token_id, max_length=padding_max_length).to(idx.device)
         if self.config.calculate_log_probs:
             rollout_log_probs = pad_2d_list_to_length(rollout_log_probs, -1, max_length=padding_max_length).to(
@@ -509,9 +564,11 @@ class vLLMRollout(BaseRollout):
         # position_ids:   [0,0,0,0,0,1,2,3, | 4,5,6,7,8,9,10,11]
         response_position_ids = position_ids[..., -1:] + delta_position_id
         position_ids = torch.cat([position_ids, response_position_ids], dim=-1)
-        response_attention_mask = get_response_mask(
-            response_id=response, eos_token=eos_token_id, dtype=attention_mask.dtype
+        response_attention_mask = _response_mask_from_lengths(
+            response, response_lengths, eos_token_id, attention_mask.dtype
         )
+        non_tensor_batch["generated_token_count"] = np.asarray(response_lengths, dtype=np.int64)
+        non_tensor_batch["generation_finish_reason"] = np.asarray(finish_reasons, dtype=object)
         attention_mask = torch.cat((attention_mask, response_attention_mask), dim=-1)
 
         # all the tp ranks should contain the same data here. data in all ranks are valid
@@ -529,7 +586,12 @@ class vLLMRollout(BaseRollout):
             # we will recompute old log prob with actor
             batch["rollout_log_probs"] = rollout_log_probs
 
-        return DataProto(batch=batch, non_tensor_batch=non_tensor_batch)
+        metadata = {}
+        if dense_sampling:
+            metadata["direct_opd_eos_token_ids"] = (
+                [eos_token_id] if isinstance(eos_token_id, int) else list(eos_token_id)
+            )
+        return DataProto(batch=batch, non_tensor_batch=non_tensor_batch, meta_info=metadata)
 
     async def resume(self, tags: list[str]):
         """Resume rollout weights or kv cache in GPU memory.

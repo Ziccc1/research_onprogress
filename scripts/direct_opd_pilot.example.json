@@ -1,0 +1,103 @@
+{
+  "student": {
+    "model": "models/Qwen3-1.7B/70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
+    "tokenizer": "models/Qwen3-1.7B/70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
+    "revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
+    "controls": [
+      {
+        "event": "EOS",
+        "token_id": 151645,
+        "evidence": "TOKENIZER_COMPATIBILITY_ADDENDUM.md §2; recheck against pinned local snapshot",
+        "piece": "<|im_end|>"
+      },
+      {
+        "event": "THINK_START",
+        "token_id": 151667,
+        "evidence": "TOKENIZER_COMPATIBILITY_ADDENDUM.md §2; recheck against pinned local snapshot",
+        "piece": "<think>"
+      },
+      {
+        "event": "THINK_END",
+        "token_id": 151668,
+        "evidence": "TOKENIZER_COMPATIBILITY_ADDENDUM.md §2; recheck against pinned local snapshot",
+        "piece": "</think>"
+      }
+    ]
+  },
+  "pairs": {
+    "1": {
+      "pre": {
+        "model": "models/DeepSeek-R1-Distill-Qwen-1.5B/ad9f0ae0864d7fbcd1cd905e3c6c5b069cc8b562",
+        "tokenizer": "models/DeepSeek-R1-Distill-Qwen-1.5B/ad9f0ae0864d7fbcd1cd905e3c6c5b069cc8b562",
+        "revision": "ad9f0ae0864d7fbcd1cd905e3c6c5b069cc8b562"
+      },
+      "post": {
+        "model": "models/JustRL-DeepSeek-1.5B/0637e4096c789c67f9eecbe8355e0bdeddede1c2",
+        "tokenizer": "models/JustRL-DeepSeek-1.5B/0637e4096c789c67f9eecbe8355e0bdeddede1c2",
+        "revision": "0637e4096c789c67f9eecbe8355e0bdeddede1c2"
+      },
+      "controls": [
+        {
+          "event": "EOS",
+          "token_id": 151643,
+          "evidence": "TOKENIZER_COMPATIBILITY_ADDENDUM.md §2; recheck against pinned local snapshot",
+          "piece": "<｜end▁of▁sentence｜>"
+        },
+        {
+          "event": "BOS",
+          "token_id": 151646,
+          "evidence": "TOKENIZER_COMPATIBILITY_ADDENDUM.md §2; recheck against pinned local snapshot",
+          "piece": "<｜begin▁of▁sentence｜>"
+        },
+        {
+          "event": "THINK_START",
+          "token_id": 151648,
+          "evidence": "TOKENIZER_COMPATIBILITY_ADDENDUM.md §2; recheck against pinned local snapshot",
+          "piece": "<think>"
+        },
+        {
+          "event": "THINK_END",
+          "token_id": 151649,
+          "evidence": "TOKENIZER_COMPATIBILITY_ADDENDUM.md §2; recheck against pinned local snapshot",
+          "piece": "</think>"
+        }
+      ]
+    },
+    "2": {
+      "pre": {
+        "model": "models/OpenMath-Nemotron-1.5B/59280da0e5508b98f4ae90e8886442f28ed561cb",
+        "tokenizer": "models/OpenMath-Nemotron-1.5B/59280da0e5508b98f4ae90e8886442f28ed561cb",
+        "revision": "59280da0e5508b98f4ae90e8886442f28ed561cb"
+      },
+      "post": {
+        "model": "models/QuestA-Nemotron-1.5B/5c0f7ec8aec547b31af6e125ea57e30622612a15",
+        "tokenizer": "models/QuestA-Nemotron-1.5B/5c0f7ec8aec547b31af6e125ea57e30622612a15",
+        "revision": "5c0f7ec8aec547b31af6e125ea57e30622612a15"
+      },
+      "controls": [
+        {
+          "event": "EOS",
+          "token_id": 151645,
+          "evidence": "TOKENIZER_COMPATIBILITY_ADDENDUM.md §2; recheck against pinned local snapshot",
+          "piece": "<|im_end|>"
+        }
+      ]
+    }
+  },
+  "dataset": "datasets/pilot-math.parquet",
+  "output": "outputs/direct_opd/pilot.jsonl",
+  "prompts": 50,
+  "responses": 4,
+  "tau": null,
+  "epsilon": null,
+  "metrics_interval": 0,
+  "metrics_max_states": 0,
+  "admission": null,
+  "rpc_timeout": 120,
+  "rpc_batch_size": 16,
+  "max_input_tokens": 8192,
+  "contract": "student-vocabulary-v1",
+  "pilot_seed": null,
+  "teacher_micro_batch_size": 1,
+  "tokenizer_audit": null
+}

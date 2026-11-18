@@ -1,204 +1,152 @@
-<h1 align="center">Not Every Token Is Worth Distilling: Selective Supervision for Direct-OPD</h1>
+# firstexperiment
 
-<p align="center">
-  <b>Distill the RL-induced policy shifts that matter most.</b>
-</p>
+本次实验研究两组 Teacher 的 RL-induced Policy Shift 是否互补，以及固定等权融合能否改善 Student 的迁移效果。训练方法采用 Dense Token-level Direct-OPD，训练与评测代码基于 S2D-OPD。
 
-<p align="center">
-  Yibo Zhao* · Zixuan Yang* · Yunshi Lan · Xiang Li†
-</p>
+## 方法与实验矩阵
 
-<p align="center">
-  School of Data Science and Engineering<br>
-  East China Normal University
-</p>
+Student 生成响应，并在每个有效位置保留原始有序 Top-16 候选。每组 Teacher 的 Pre-RL 和 Post-RL checkpoint 对同一组候选评分，取 Post-RL 与 Pre-RL 的 log-prob 差作为该组 Policy Shift。E3 在相同候选坐标上等权融合两组 Shift。Dense Reward 为 Shift 与 Student Top-16 概率权重的乘积，并停止梯度。Actor 使用初始 Student 作为 KL 参考。
 
-<p align="center">
-  * Equal contribution · † Corresponding author
-</p>
+Student 为 Qwen3-1.7B。
 
-<p align="center">
-  <a href="https://hub.docker.com/r/yibozhao624/selective-direct-opd">
-    <img src="https://img.shields.io/badge/Docker-Environment-2496ED?style=for-the-badge&amp;logo=docker&amp;logoColor=white" alt="Docker environment">
-  </a>
-  <a href="https://arxiv.org/abs/2609.29142">
-    <img src="https://img.shields.io/badge/arXiv-2609.29142-B31B1B?style=for-the-badge&amp;logo=arxiv&amp;logoColor=white" alt="arXiv paper">
-  </a>
-  <a href="https://huggingface.co/SelectiveDOPD">
-    <img src="https://img.shields.io/badge/Hugging%20Face-Models-FFD21E?style=for-the-badge&amp;logo=huggingface&amp;logoColor=black" alt="Hugging Face models">
-  </a>
-</p>
+| 实验 | 训练信号 |
+|---|---|
+| E0 | 初始 Student，直接评测 |
+| E1 | Pair 1 · DeepSeek-R1-Distill-Qwen-1.5B → JustRL-DeepSeek-1.5B |
+| E2 | Pair 2 · OpenMath-Nemotron-1.5B → QuestA-Nemotron-1.5B |
+| E3 | Pair 1 和 Pair 2，固定 0.5 / 0.5 |
 
-This repository contains the official code release for **<u>S</u>elective <u>S</u>upervision for <u>D</u>irect-OPD** (S2D-OPD).
+当前 Student-Vocabulary Baseline 要求普通 Student 候选 ID 在启用的 Teacher 词表中具有同一 ID 语义。显式登记的控制事件单独处理。必需评分缺失、不兼容或非有限时拒绝更新。正式入口禁用 S2D Selective Supervision。
 
-## Quick Start
+### 一步训练如何得到 Reward
 
-Use the [prebuilt Docker environment](https://hub.docker.com/r/yibozhao624/selective-direct-opd) with the published image tag:
-
-```bash
-docker pull yibozhao624/selective-direct-opd:cu128-py312-np226-wandb-latest
-docker run --gpus all --rm -it \
-  -v "$PWD":/workspace -w /workspace \
-  yibozhao624/selective-direct-opd:cu128-py312-np226-wandb-latest bash
+```mermaid
+flowchart TD
+    A["Student rollout"] --> B["原有序 Top-16 候选与 Student 权重 q"]
+    B -->|"E1 或 E3"| C["Pair 1 · 共用上下文的 Pre/Post 评分"]
+    B -->|"E2 或 E3"| D["Pair 2 · 共用上下文的 Pre/Post 评分"]
+    C --> E["Pair 1 Shift"]
+    D --> F["Pair 2 Shift"]
+    E --> G["E1 取 Pair 1 · E2 取 Pair 2 · E3 取固定等权融合"]
+    F --> G
+    G --> H["核验本组全部有效候选评分"]
+    H -->|"评分齐全且有限"| I["保留候选轴的 Dense Reward"]
+    H -->|"缺失、不兼容或非有限"| J["拒绝更新并留下失败记录"]
+    I --> K["Dense Actor 更新 + 初始 Student KL"]
 ```
 
-The image provides the software environment; model weights and the training data must still be prepared as described below. Alternatively, install dependencies with Conda:
+令 $v_{t,j}$ 为状态 $t$ 的第 $j$ 个 Student 候选，$q_{t,j}$ 为原始 Top-16 log-prob 在候选轴上归一化后的权重。对 Pair $i$，Pre/Post 在同一 Pair-native 前缀上评分，计算：
 
-```bash
-conda create -n s2d-opd python=3.12 -y
-conda activate s2d-opd
+$$
+\Delta_i(t,j)=\log\pi_{i,\mathrm{post}}(v_{t,j}\mid s_{i,t})-
+\log\pi_{i,\mathrm{pre}}(v_{t,j}\mid s_{i,t}).
+$$
 
-cd verl
-USE_MEGATRON=0 bash scripts/install_vllm_sglang_mcore.sh
-python -m pip install math-verify pyarrow transformers
-cd ..
+E3 使用 $e=0.5\Delta_1+0.5\Delta_2$；E1、E2 分别使用各自的单组 Shift。候选级训练 Reward 是 $\operatorname{stopgrad}(q\odot e)$。候选 ID、$q$、Shift 和 Reward 对齐在 `[B,T,16]`，有效响应 mask 为 `[B,T]`。不同 Pair 共享原始消息与历史，同组 Pre/Post 共享完全相同的 Teacher 前缀；跨组模板与内部 Token 序列可能不同。
 
+## 运行流程
+
+准备 Linux 运行环境、本地固定版本的模型快照、训练与 Pilot 数据，以及登记的评测 split。运行依赖包括 PyTorch、Ray、FSDP 和 vLLM。[配置示例](scripts/direct_opd_pilot.example.json)列出所需字段，[上游环境说明](docs/setup.md)用于参考依赖和数据准备。
+
+| 阶段 | 输入与操作 | 输出或准入条件 |
+|---|---|---|
+| 1. 模型与 Tokenizer 审计 | 从示例建立配置，核验五套本地快照、控制事件和登记候选域的 Token ID 语义。 | 生成审计清单，登记文件路径与 SHA-256。 |
+| 2. 固定 Pilot | 对同一个 Student checkpoint 运行 50 个登记题目，每题 4 条响应。两组 Teacher 评分共享这些原始响应和 Top-16。 | Pilot JSONL 保存实际请求 seed、采样设置、五模型加载回执、逐侧分数、覆盖与机制摘要。有效候选分母为实际有效状态数 × 16。 |
+| 3. 正式训练 | 用相同 Student 初始化、配对 seed、数据设置和有效 Student Token Budget 运行 E1–E3。每个臂与 seed 使用独立 checkpoint 目录。 | 按臂核验 schema 4 准入证据。E1/E2 只要求各自 Pair 完整，E3 需要两个 Pair 均完整。正式运行继续逐批核验。 |
+| 4. 独立评测 | E0–E3 共用登记清单。AIME24/25 用于验证，AIME26、HMMT Nov 2025 和 HMMT Feb 2026 用作留出。入口核验 split 的文件哈希、完整题集和每题 32 个请求 seed。 | 保存逐请求结果及 Mean@32。留出使用已选定并冻结的 checkpoint。 |
+| 5. 配对比较 | 在相同预算与评测日程下比较 `E3−E1`、`E3−E2`，结合冻结 Pilot 解释来源差异、互补与抵消。 | 按题与训练 seed 保留配对关系。缺少任一训练臂时报告可用结果和缺失原因，完整 Ensemble 增益仍待验证。 |
+
+以下命令从仓库根目录执行。
+
+~~~bash
 export PYTHON_BIN="$(command -v python)"
-```
+export PYTHONPATH="$PWD/verl:${PYTHONPATH:-}"
 
-See the [setup guide](docs/setup.md) for data preparation, paths, and launch options.
+mkdir -p runs
+cp scripts/direct_opd_pilot.example.json runs/pilot.json
 
-For **TA selection + Direct-OPD**, run `bash scripts/train_justrl_qwen_ta_top10.sh`.
-This uses exact teacher/student union statistics and a rollout-wide 10% position
-budget while retaining the Direct-OPD reward and objective. See the
-[TA setup notes](docs/setup.md#ta-selection--direct-opd) for K/budget overrides
-and the additional student scoring forward.
+# 先填写已登记的模型、Tokenizer 和数据路径
+"$PYTHON_BIN" -m verl.workers.reward_model.direct_opd_audit runs/pilot.json \
+  --domain "$AUDIT_DOMAIN" --data-version "$AUDIT_DATA_VERSION" \
+  --output runs/tokenizer-audit.json
 
-## Repository layout
+# 把审计清单路径和 SHA-256 写入 runs/pilot.json
+"$PYTHON_BIN" -m verl.workers.reward_model.direct_opd_preflight runs/pilot.json
+bash scripts/direct_opd_pilot.sh runs/pilot.json
 
-```text
-.
-├── README.md
-├── LICENSE
-├── docs/setup.md                         # Detailed setup instructions
-├── eval/                                 # Validation and held-out datasets
-├── scripts/
-│   ├── train_s2d_opd.sh                    # Configurable training entry point
-│   ├── eval.sh                             # Validation-only evaluation entry point
-│   ├── prepare_skywork_math.py             # Training-data converter
-│   ├── train_ladder.sh                     # Select a divergence percentile interval
-│   ├── train_justrl_qwen_js_top10.sh        # Highest-divergence 10% of tokens
-│   ├── train_justrl_qwen_js_bottom10.sh     # Lowest-divergence 10% of tokens
-│   ├── train_justrl_qwen_random_top10.sh    # Random 10% of tokens
-│   └── convert_fsdp_to_hf.sh               # Export FSDP checkpoints to HF format
-└── verl/
-    ├── scripts/                           # Dependency installation and utilities
-    ├── tests/                             # Bundled tests
-    ├── requirements*.txt                  # Dependency specifications
-    ├── pyproject.toml                     # Package/build configuration
-    ├── setup.py
-    ├── LICENSE                            # Upstream license
-    └── verl/
-        ├── trainer/                       # Training entry point, PPO loop and configs
-        ├── workers/                       # Actor, rollout and reward-model workers
-        ├── models/                        # Model implementations and integrations
-        ├── utils/                         # Data loading, reward scoring and utilities
-        └── model_merger/                  # Checkpoint export implementation
-```
+# 通过准入后，设置已登记的 TRAINING_SEED 和 TOTAL_TRAINING_STEPS
+bash scripts/direct_opd_train.sh E3 runs/e3.json
 
-The token-selection implementation is in [`verl/verl/workers/actor/dp_actor.py`](verl/verl/workers/actor/dp_actor.py). Experiment settings and environment-variable overrides are defined in [`scripts/train_s2d_opd.sh`](scripts/train_s2d_opd.sh).
+# 设置 EVALUATION_SPLIT、EVALUATION_SEED、EVALUATION_MANIFEST、
+# EVALUATION_MANIFEST_SHA256 及唯一的 EXPERIMENT_NAME
+# 留出评测另需 EVALUATION_FROZEN_CHECKPOINT 和 EVALUATION_FROZEN_CHECKPOINT_SHA256
+bash scripts/eval.sh "$EVALUATION_MODEL_PATH"
+~~~
 
-Student-entropy and reward-magnitude selectors, plus separate reward-only and
-KL-only masking ablations, are available through dedicated launchers. See
-[selection and masking ablations](docs/setup.md#selection-and-masking-ablations)
-for commands, signal definitions, and normalization details.
+## 研究指标与记录位置
 
-## Models and data
+43 项指标保留原编号。下表按研究问题展示，公式、优先级、主辅口径和待确认事项见[指标字典](docs/METRIC_DICTIONARY.md)。
 
-The datasets under `eval/` have two distinct roles: AIME24 and AIME25 are used for validation during training, while AIME26, HMMT November 2025, and HMMT February 2026 are reserved for held-out evaluation. Download the following model weights separately and place them under `models/`:
+| 想看什么 | 对应指标 |
+|---|---|
+| 单组 Shift 的幅度与分布 | #1 L1 范数、#2 L2 范数、#3 最大绝对 Shift、#4 标准差、#5 正 Shift 比例、#6 负 Shift 比例、#7 近零比例、#8 Student 加权绝对 Shift、#9 Shift 集中度 |
+| 两个 16 维向量的方向、排序和距离 | #10 余弦相似度、#11 Student 加权余弦、#12 Spearman 秩相关、#13 欧氏距离、#14 归一化欧氏距离、#15 幅度比 |
+| 两组是否在同一候选上同向 | #16 符号一致率、#17 Student 加权符号一致率。分别报告双正、双负和总一致率 |
+| 支持、来源特异性与冲突 | #18 双 Active 支持占比、#19 来源特异支持占比、#20 冲突占比、#21 双不活跃占比、#22 双 Active 概率质量、#23 来源特异概率质量、#24 冲突概率质量、#25 支持并集占比、#26 方向性冲突幅度 |
+| 融合信号有多强、抵消多少 | #27 Ensemble L1、#28 Ensemble L2、#29 Ensemble 标准差、#30 抵消比率、#31 Student 加权 Ensemble Reward |
+| Student 和训练 Reward 如何变化 | #32 初始 Student KL 漂移、#33 熵变化、#34 策略更新幅度、#35 Reward 均值、#36 Reward 标准差、#37 正 Reward 比例 |
+| 下游表现 | #38 Pass@1、#39 Pass@K、#40 Mean@K、#41 投票准确率、#42 有效答案率 |
+| 两组在同一候选上的差异 | #43 Cross-Pair Shift Variance，按原 Student 权重计算两组 Shift 的逐候选方差 |
 
-- [Qwen3-1.7B](https://huggingface.co/Qwen/Qwen3-1.7B) (student)
-- [JustRL-DeepSeek-1.5B](https://huggingface.co/hbx/JustRL-DeepSeek-1.5B) (post-RL teacher)
-- [DeepSeek-R1-Distill-Qwen-1.5B](https://huggingface.co/deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B) (pre-RL teacher reference)
+**Agreement 与 Conflict 的分母。** 候选在满足 $|\Delta_i|>\tau$ 时对该组为 Active。#16–17 只在双 Active 上计算。#20、#24 主报全候选冲突占比或概率质量，同时另报双 Active 条件口径。#26 的主口径只聚合双 Active 异号候选，另报未门控敏感性。#30 分开报告 Student 加权的逐候选 L1 抵消和向量整体 L2 衰减。条件分母为空、向量范数过小或评分缺失时按字典记 NA。
 
-The default paths are:
+**几何量的比较单位。** 所有向量比较使用同一个 Student 状态、同一组有序 Top-16 候选和原始 $q$。正式机制分析逐状态求值，再依次汇总到响应、题目和数据集，报告有效分母与 NA 比例。下游统计以题目为单位。待确认的几何、训练动态与下游定义可输出候选分析，正式结果采用已登记口径。
 
-```text
-models/
-├── Qwen3-1.7B/                            # Student
-├── JustRL-DeepSeek-1.5B/                   # Post-RL teacher
-└── DeepSeek-R1-Distill-Qwen-1.5B/           # Pre-RL teacher reference
-datasets/
-└── train/
-    └── skywork-or1-math-dapo-original.parquet
-eval/
-├── aime24.parquet
-├── aime25.parquet
-├── aime26.parquet
-├── hmmt_nov_2025.parquet
-└── hmmt_feb_2026.parquet
-```
+| 什么时候记录 | 本地数据 |
+|---|---|
+| 每个成功训练步 | Actor 指标、各来源的加权 Shift 与 Reward、#35–37 的候选级和状态级统计，以及 Teacher 总评分与分侧 RPC 耗时。E3 可在同一步看到 Pair 1、Pair 2 和 Ensemble。 |
+| 配置的 E3 周期步 | 通过 `metrics_interval` 和 `metrics_max_states` 启用，从当前训练批抽样记录 Agreement、向量范数、余弦、Conflict、Cancellation 和 Variance。日志附有效状态数和 NA 比例。 |
+| 每次固定 Pilot | 一份 JSONL 保存原有序候选、两组 Pre/Post 与 Shift、$q$、覆盖和摘要，可复算每个状态的 16 维向量和机制指标。 |
+| 每次独立评测或 checkpoint 离线对照 | 逐请求评测 JSONL 与 #40 Mean@32。#32–34 需要冻结状态上的 checkpoint 对照，#38–39、#41–42 依登记估计器、Sample ID 和答案规则离线计算。 |
 
-The training data is not included. Follow the [setup guide](docs/setup.md#training-data) to prepare the Skywork-OR1 training parquet.
+本次实验入口默认写本地日志，可启用结构化文件后端。采集与复算命令见[运行手册 · 本地研究指标](docs/TRAINING_RUNBOOK.md#本地研究指标)。
 
-To use files stored elsewhere, set the following variables before training:
+## 仓库结构
 
-```bash
-export ACTOR_MODEL_PATH="/path/to/Qwen3-1.7B"
-export REWARD_MODEL_PATH="/path/to/JustRL-DeepSeek-1.5B"
-export TEACHER_REF_MODEL_PATH="/path/to/DeepSeek-R1-Distill-Qwen-1.5B"
-export TRAIN_DATASET="/path/to/train.parquet"
-export TEST_DATASET="['/path/to/aime24.parquet','/path/to/aime25.parquet']"
-```
+~~~text
+scripts/
+  direct_opd_pilot.example.json    模型、审计和 Pilot 配置示例
+  direct_opd_pilot.sh              固定 rollout 诊断
+  direct_opd_train.sh              已获准的 E1–E3 训练入口
+  eval.sh                         独立评测
+  convert_fsdp_to_hf.sh            导出 FSDP checkpoint
+verl/
+  tests/                          CPU/Mock 回归与准入测试
+  verl/trainer/                   Hydra 入口及训练 Driver
+  verl/workers/actor/             Dense Actor 更新与 KL
+  verl/workers/reward_model/      审计、Teacher 评分、准入、指标及恢复
+  verl/workers/rollout/           Student 生成与逐请求元数据
+docs/
+  setup.md                        上游环境和数据准备参考
+  TRAINING_RUNBOOK.md              本次实验的配置、准入与运行命令
+  EXPERIMENT_PROTOCOL.md           实验矩阵、数据 split 与比较规则
+  METRIC_DICTIONARY.md              43 项指标的编号、定义与统计口径
+research/
+  METHOD_SPECIFICATION.md         当前方法规范与历史设计记录
+~~~
 
-## Running experiments
+## 参考文档
 
-Run commands from the repository root after activating the environment and preparing the required files. For local console logging without a W&B account:
+| 文档 | 查什么 |
+|---|---|
+| [方法规范 · 当前活动方法](research/METHOD_SPECIFICATION.md#当前活动方法student-vocabulary-v1) | Teacher 上下文和候选事件、Policy Shift、Reward 张量与 Dense 更新。 |
+| [实验协议 · 当前协议](docs/EXPERIMENT_PROTOCOL.md#当前协议正式准入-schema-4) | 审计、固定 Pilot、条件准入、E0–E3、登记评测及配对比较。 |
+| [运行手册](docs/TRAINING_RUNBOOK.md) | 启动命令、配置示例、schema 4 工件、checkpoint 恢复和本地离线指标。 |
+| [指标字典](docs/METRIC_DICTIONARY.md) | 全部 43 项正式编号、精确定义、Core / Secondary、分母、阈值和待确认项。 |
 
-```bash
-export PYTHON_BIN="$(command -v python)"
-export LOGGER="['console']"
+## 验证状态
 
-# Highest-divergence 10% of tokens
-bash scripts/train_justrl_qwen_js_top10.sh
+当前代码已通过 148 项定向 CPU/Mock 回归测试。真实五模型 Pilot、GPU 和八 rank 执行、目标评测数据及正式训练和评测仍待服务器验收。
 
-# Lowest-divergence 10% of tokens
-bash scripts/train_justrl_qwen_js_bottom10.sh
+## 研究与代码来源
 
-# Random 10% of tokens (default selection seed: 42)
-bash scripts/train_justrl_qwen_random_top10.sh
-
-# A specified divergence percentile interval, e.g. the 20th–30th percentiles
-bash scripts/train_ladder.sh 20_30
-```
-
-Choose one experiment per run. For a custom relative-selection experiment:
-
-```bash
-JS_TOKEN_SELECTION_MODE=relative \
-JS_TOP_FRACTION=0.10 \
-EXPERIMENT_NAME=s2d_opd_relative_top10 \
-bash scripts/train_s2d_opd.sh
-```
-
-The scripts otherwise default to console and W&B logging. The console-only override above keeps experiment logs local. By default, `MANAGE_RAY=True` stops existing local Ray processes and starts a local Ray head; use a dedicated training machine or set `MANAGE_RAY=False` when using an already configured Ray runtime.
-
-Checkpoints are saved under `${OUTPUT_ROOT}/${EXPERIMENT_NAME}`, validation generations under its `outputs/validation_log/` directory, and training logs under `${LOG_ROOT}/${EXPERIMENT_NAME}.log`.
-
-## Evaluation
-
-Evaluate a Hugging Face-format model on the three held-out datasets:
-
-```bash
-bash scripts/eval.sh /path/to/model
-```
-
-By default, the script evaluates AIME26, HMMT November 2025, and HMMT February 2026. It uses the same rollout and validation path as training with `VAL_ONLY=True`. Set `TEST_DATASET` to evaluate a subset and `VAL_N` to change the number of sampled responses per problem.
-
-## Acknowledgments
-
-This implementation builds on [Direct-OPD](https://github.com/BytedTsinghua-SIA/Direct-OPD) and [verl](https://github.com/volcengine/verl). We thank their contributors for releasing the code and infrastructure.
-
-## Reference
-
-```bibtex
-@misc{zhao2026tokenworthdistillingselective,
-      title={Not Every Token Is Worth Distilling: Selective Supervision for Direct-OPD},
-      author={Yibo Zhao and Zixuan Yang and Yunshi Lan and Xiang Li},
-      year={2026},
-      eprint={2609.29142},
-      archivePrefix={arXiv},
-      primaryClass={cs.LG},
-      url={https://arxiv.org/abs/2609.29142},
-}
-```
+训练方法来源于 [Direct-OPD](https://github.com/BytedTsinghua-SIA/Direct-OPD)。工程代码基于 [S2D-OPD](https://github.com/Luli3220/S2D-OPD) 的提交 `af3181b86320a0bf558ba8cf62789af01a60220c`，仓库保留上游[许可证](LICENSE)。
