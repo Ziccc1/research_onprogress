@@ -111,27 +111,6 @@ def _derive_validation_request_seed(base_seed: int, sample_index: int) -> int:
     return (int(base_seed) + int(sample_index)) % (2**31)
 
 
-def _serialize_sampling_field(value):
-    from enum import Enum
-
-    if isinstance(value, Enum):
-        return value.value
-    if isinstance(value, (set, frozenset)):
-        return sorted(value)
-    raise TypeError(f"Unrecordable Pilot SamplingParams field: {type(value).__name__}")
-
-
-def _pilot_sampling_record(params):
-    import json
-
-    return json.dumps(
-        {name: getattr(params, name) for name in params.__struct_fields__ if name != "seed"},
-        sort_keys=True,
-        allow_nan=False,
-        default=_serialize_sampling_field,
-    )
-
-
 def _build_validation_sampling_params(
     sampling_params,
     overrides: dict,
@@ -493,14 +472,7 @@ class vLLMRollout(BaseRollout):
                 base_seed=seed,
                 batch_size=batch_size,
             )
-            if dense_sampling and prompts.meta_info.get("direct_opd_pilot_request_evidence", False):
-                non_tensor_batch["dense_request_seed"] = np.asarray(
-                    [params.seed for params in sampling_params], dtype=np.int64
-                )
-                non_tensor_batch["dense_request_sampling"] = np.asarray(
-                    [_pilot_sampling_record(params) for params in sampling_params], dtype=object
-                )
-            elif not dense_sampling:
+            if not dense_sampling:
                 registered = prompts.meta_info.get("direct_opd_validation_request_seeds")
                 if registered is not None and any(
                     index >= len(registered) or param.seed != registered[index]
@@ -586,12 +558,7 @@ class vLLMRollout(BaseRollout):
             # we will recompute old log prob with actor
             batch["rollout_log_probs"] = rollout_log_probs
 
-        metadata = {}
-        if dense_sampling:
-            metadata["direct_opd_eos_token_ids"] = (
-                [eos_token_id] if isinstance(eos_token_id, int) else list(eos_token_id)
-            )
-        return DataProto(batch=batch, non_tensor_batch=non_tensor_batch, meta_info=metadata)
+        return DataProto(batch=batch, non_tensor_batch=non_tensor_batch, meta_info={})
 
     async def resume(self, tags: list[str]):
         """Resume rollout weights or kv cache in GPU memory.

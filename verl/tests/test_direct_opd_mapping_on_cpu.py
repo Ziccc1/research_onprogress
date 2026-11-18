@@ -30,7 +30,7 @@ package.__path__ = [str(root / "verl" / "workers" / "reward_model")]
 sys.modules[package.__name__] = package
 mapping = importlib.import_module(f"{package.__name__}.direct_opd_mapping")
 scoring = importlib.import_module(f"{package.__name__}.direct_opd_scoring")
-pilot = importlib.import_module(f"{package.__name__}.direct_opd_pilot")
+configuration = importlib.import_module(f"{package.__name__}.direct_opd_config")
 training = importlib.import_module(f"{package.__name__}.direct_opd_training")
 update = importlib.import_module(f"{package.__name__}.direct_opd_update")
 audit = importlib.import_module(f"{package.__name__}.direct_opd_audit")
@@ -231,8 +231,9 @@ def test_router_pre_post_share_exact_plan_and_rank_failures_reject():
 
 
 @pytest.mark.parametrize(("arm", "pairs", "expected"), [("E1", (1,), 1.0), ("E2", (2,), 4.0), ("E3", (1, 2), 2.5)])
-def test_arm_shift_ensemble_dense_reward_and_unchanged_jsd_diagnostics(arm, pairs, expected):
-    config = pilot.read_config(root.parents[0] / "scripts/direct_opd_pilot.example.json", arm=arm)
+def test_arm_shift_ensemble_dense_reward_and_mechanism_diagnostics(arm, pairs, expected):
+    config = configuration.read_config(root.parents[0] / "scripts/direct_opd_train.example.json", arm=arm)
+    assert config["prompts"] == 128 and config["responses"] == 4
     rollout = make_rollout()
     assert tuple(map(int, config["pairs"])) == pairs
     active = {pair: adapters()[pair] for pair in pairs}
@@ -250,24 +251,10 @@ def test_arm_shift_ensemble_dense_reward_and_unchanged_jsd_diagnostics(arm, pair
     for pair in pairs:
         assert local_metrics[f"research/pair{pair}/8"] == pytest.approx({1: 1.0, 2: 4.0}[pair])
     assert local_metrics["research/state_reward/35"] == pytest.approx(expected)
-    # JSD consumes diagnostics only. It changes neither reward, mask nor the Student weights.
     if pairs == (1, 2):
         assert local_metrics["research/ensemble/weighted_reward_state_mean"] == pytest.approx(expected)
         assert local_metrics["research/periodic/sampled_states"] == 1
         assert local_metrics["research/periodic/43/mean/state_mean"] == pytest.approx(2.25)
-        mask = rollout.response_mask.clone()
-        result = pilot.diagnostic_summary(
-            list(pilot.scoring_records(report, rollout, ["p"])),
-            prompts=1,
-            responses=1,
-            tau=0.1,
-            epsilon=1e-8,
-        )
-        assert "jsd.cross_pre" in result["summaries"]
-        torch.testing.assert_close(
-            scoring.prepare_dense_reward(report, rollout, pairs)["rm_scores"], reward["rm_scores"]
-        )
-        torch.testing.assert_close(rollout.response_mask, mask)
     with pytest.raises(ValueError, match="original ordered"):
         scoring.prepare_dense_reward(dict(reversed(list(report.items()))), rollout, pairs)
 
@@ -295,7 +282,7 @@ def test_invalid_candidate_aborts_before_optimizer_and_preserves_original_failed
 
 
 def test_tokenizer_audit_verifies_domain_mapping_and_five_artifacts(tmp_path, monkeypatch):
-    config = pilot.read_config(root.parents[0] / "scripts/direct_opd_pilot.example.json", arm="E3")
+    config = configuration.read_config(root.parents[0] / "scripts/direct_opd_train.example.json", arm="E3")
     domain = tmp_path / "domain.jsonl"
     domain.write_text(
         json.dumps(
@@ -328,124 +315,8 @@ def test_tokenizer_audit_verifies_domain_mapping_and_five_artifacts(tmp_path, mo
         audit.verify_tokenizer_audit(config)
 
 
-@pytest.mark.parametrize("rpc_fails", [False, True])
-def test_pilot_writes_original_sample_and_research_report(tmp_path, monkeypatch, rpc_fails):
-    dataset = tmp_path / "pilot.parquet"
-    dataset.write_bytes(b"mock dataset")
-    admission = importlib.import_module(f"{package.__name__}.direct_opd_admission")
-    monkeypatch.setattr(admission, "source_identity", lambda: "locked")
-    stops = []
-    if rpc_fails:
-
-        def scorer_for_probe(*args):
-            def reply(chunk, *, pair, revision, **kwargs):
-                if revision == "2-post":
-                    raise TimeoutError("injected fourth Teacher failure")
-                scores = scoring.score_teacher_states(
-                    MockTeacher(),
-                    chunk,
-                    device="cpu",
-                    max_input_tokens=64,
-                    micro_batch_size=1,
-                )
-                return [(0, revision, scores)]
-
-            return scoring.RayStateScorer(
-                {
-                    (pair, side): scoring.TeacherRoute(
-                        f"{pair}-{side}",
-                        (0,),
-                        SimpleNamespace(score_direct_opd_states=reply),
-                    )
-                    for pair in (1, 2)
-                    for side in ("pre", "post")
-                },
-                timeout=5,
-                max_input_tokens=64,
-                micro_batch_size=1,
-                stop_group=lambda: stops.append(True),
-                get_results=lambda refs, timeout: refs,
-            )
-
-        monkeypatch.setattr(pilot, "configured_scorer", scorer_for_probe)
-    else:
-        monkeypatch.setattr(pilot, "configured_scorer", lambda *args: mock_route)
-    rollout = make_rollout()
-    batch = SimpleNamespace(
-        batch={
-            "student_top_k_ids": rollout.topk_ids,
-            "student_top_k_log_probs": rollout.student_log_probs,
-            "prompts": torch.tensor([[0, 42, 11]]),
-            "attention_mask": torch.tensor([[0, 1, 1, 1, 1, 0]]),
-            "responses": rollout.responses,
-            "response_mask": rollout.response_mask,
-        },
-        non_tensor_batch={
-            "raw_prompt": rollout.messages,
-            "data_source": ["fixed"],
-            "dense_sample_index": [0],
-            "dense_request_seed": [985],
-            "dense_request_sampling": ['{"n":1,"temperature":0.7}'],
-            "generation_finish_reason": ["stop"],
-            "generated_token_count": [2],
-        },
-        meta_info={"direct_opd_eos_token_ids": [40]},
-    )
-    output = tmp_path / "pilot.jsonl"
-    config = {
-        "dataset": str(dataset),
-        "output": str(output),
-        "student": {"revision": "r"},
-        "prompts": 1,
-        "responses": 1,
-        "tau": 0.1,
-        "epsilon": 1e-8,
-        "pilot_seed": 18,
-        "max_input_tokens": 64,
-        "teacher_micro_batch_size": 1,
-        "rpc_batch_size": 8,
-        "tokenizer_audit": {"sha256": "approved-audit"},
-    }
-    load_receipts = {"student": [[0, "snapshot", "tokenizer", "config"]]}
-    if rpc_fails:
-        with pytest.raises(scoring.TeacherRPCError, match="Pair 2 post"):
-            pilot.run_pilot_batch(batch, config, adapters(), {}, stop_group=lambda: None, load_receipts=load_receipts)
-        rows = [json.loads(line) for line in output.read_text(encoding="utf-8").splitlines()]
-        candidates = [row for row in rows if row["kind"] == "candidate"]
-        assert len(candidates) == 32 and stops == [True]
-        for row in candidates:
-            assert row["pairs"]["1"]["supported"] and row["shift"] is None
-            assert row["pairs"]["2"]["pre"] is not None and row["pairs"]["2"]["post"] is None
-            assert row["pairs"]["2"]["post_failure"] == "TEACHER_RPC_TIMEOUT"
-        assert rows[-2] == {
-            "kind": "teacher_rpc_failure",
-            "pair": 2,
-            "side": "post",
-            "states": [[0, 0], [0, 1]],
-            "code": "TEACHER_RPC_TIMEOUT",
-        }
-        assert rows[-1]["status"] == "failed"
-        assert not any(row["kind"] == "summary" for row in rows)
-        return
-    pilot.run_pilot_batch(batch, config, adapters(), {}, stop_group=lambda: None, load_receipts=load_receipts)
-    rows = [json.loads(line) for line in output.read_text(encoding="utf-8").splitlines()]
-    assert rows[0]["source_sha256"] == "locked" and rows[0]["tokenizer_audit_sha256"] == "approved-audit"
-    assert rows[0]["generation_settings"] == {"n": 1, "temperature": 0.7}
-    assert rows[0]["load_receipts"] == load_receipts
-    assert rows[1]["request_seed"] == 985 and rows[1]["response_ids"] == [8, 40]
-    assert rows[1]["prompt_token_ids"] == [42, 11]
-    assert sum(row["kind"] == "candidate" for row in rows) == 32
-    assert rows[-2]["summary"]["coverage"]["joint"]["complete_prompts"] == 1
-    assert "11" in rows[-2]["summary"]["summaries"]
-    assert rows[-2]["summary"]["research"]["11"] == "PENDING_DEFINITION"
-    assert len(rows[-2]["summary"]["research"]) == 43
-    assert rows[-1] == {"kind": "terminal", "status": "complete"}
-    with pytest.raises(FileExistsError):
-        pilot.run_pilot_batch(batch, config, adapters(), {}, stop_group=lambda: None, load_receipts=load_receipts)
-
-
 def test_pair_loader_rejects_pre_post_template_mismatch(monkeypatch):
-    config = pilot.read_config(root.parents[0] / "scripts/direct_opd_pilot.example.json", arm="E1")
+    config = configuration.read_config(root.parents[0] / "scripts/direct_opd_train.example.json", arm="E1")
     paths = {Path(config["student"]["tokenizer"]).name: vocabulary()}
     for side in ("pre", "post"):
         paths[config["pairs"]["1"][side]["revision"]] = vocabulary(10)
@@ -573,7 +444,7 @@ def test_reply_from_one_rank_is_retained_when_later_rank_faults(monkeypatch, tmp
     assert all(scores[2]["post"] is None for scores in report.values())
     with pytest.raises(ValueError, match="Incomplete Dense"):
         scoring.prepare_dense_reward(report, rollout, (1, 2))
-    pilot.write_failed_batch(tmp_path, 1, rollout, report, failure.value, required_pairs={1, 2})
+    training.write_failed_batch(tmp_path, 1, rollout, report, failure.value, required_pairs={1, 2})
     rows = [json.loads(line) for line in next(tmp_path.glob("failed_step_1_*.jsonl")).read_text().splitlines()]
     partial = [row for row in rows if row["kind"] == "teacher_rank_partial"]
     assert len(partial) == 2

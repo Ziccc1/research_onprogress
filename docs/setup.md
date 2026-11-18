@@ -63,13 +63,11 @@ The converter applies the DAPO-style prompt used by Direct-OPD and validates the
 
 ## Training
 
-Launch the default selective training configuration:
+For the current Direct-OPD E1–E3 experiments, follow the [training runbook](TRAINING_RUNBOOK.md). The shared launcher also supports a standalone single-pair run with dense supervision.
 
 ```bash
 bash scripts/train_s2d_opd.sh
 ```
-
-The repository also provides launchers for the top-10%, bottom-10%, random-token, and percentile-interval experiments under `scripts/`.
 
 To redirect models, data, checkpoints, and logs:
 
@@ -98,15 +96,18 @@ AIME24 and AIME25 are used as validation sets during training. Checkpoints are s
 
 ## Selection and masking ablations
 
-The following launchers use Qwen3-1.7B with the JustRL teacher/reference pair,
-the existing top-10% per-response selection, and separate experiment directories:
+For the JustRL teacher/reference pair, run `scripts/train_s2d_opd.sh` with the
+settings below and `JS_TOKEN_FILTER_ENABLED=True`. Set a unique `EXPERIMENT_NAME` for each run. The default relative
+selector ranks the top 10% within each response.
 
-| Experiment | Command | Reward positions | Anchor-KL positions |
+| Experiment | Environment overrides | Reward positions | Anchor-KL positions |
 | --- | --- | --- | --- |
-| Student entropy | `bash scripts/train_justrl_qwen_entropy_top10.sh` | Selected | Selected |
-| Reward magnitude | `bash scripts/train_justrl_qwen_reward_magnitude_top10.sh` | Selected | Selected |
-| JSD reward-only mask | `bash scripts/train_justrl_qwen_js_reward_only_top10.sh` | Selected | All valid |
-| JSD KL-only mask | `bash scripts/train_justrl_qwen_js_kl_only_top10.sh` | All valid | Selected |
+| Student entropy | `TOKEN_SELECTION_SCORE=entropy` | Selected | Selected |
+| Reward magnitude | `TOKEN_SELECTION_SCORE=reward_magnitude` | Selected | Selected |
+| JSD reward-only mask | `TOKEN_MASK_SCOPE=reward_only` | Selected | All valid |
+| JSD KL-only mask | `TOKEN_MASK_SCOPE=kl_only` | All valid | Selected |
+
+Use `JS_TOKEN_SELECTION_MODE=ladder JS_LADDER_SPLIT=90_100` for the former top-10% ladder preset, or set the split to `0_10` for bottom-10%. Use `JS_TOKEN_SELECTION_MODE=random` for random selection.
 
 The main launcher exposes two independent settings:
 
@@ -119,7 +120,7 @@ The main launcher exposes two independent settings:
 For example, entropy selection with a dense KL anchor:
 
 ```bash
-TOKEN_SELECTION_SCORE=entropy TOKEN_MASK_SCOPE=reward_only \
+JS_TOKEN_FILTER_ENABLED=True TOKEN_SELECTION_SCORE=entropy TOKEN_MASK_SCOPE=reward_only \
 JS_TOP_FRACTION=0.10 JS_TOKEN_SELECTION_MODE=relative \
 bash scripts/train_s2d_opd.sh
 ```
@@ -137,8 +138,7 @@ For divergence, entropy and reward magnitude, all ranking scopes, percentile
 intervals and absolute cutoffs apply to the chosen score. Thresholds therefore
 have score-specific units; the legacy `js_*` option
 names are retained for compatibility. Random selection still ignores scores.
-`actor/js_*` score statistics remain teacher/reference divergence diagnostics;
-`actor/selection_score_*` reports the actual ranking signal. The reward and KL
+With filtering enabled, the reward and KL
 keep ratios are logged separately as `actor/reward_token_keep_ratio` and
 `actor/kl_token_keep_ratio` (the latter describes the mask when KL is enabled).
 
@@ -153,19 +153,15 @@ regularization retains the selected-position mask regardless of mask scope.
 
 ## TA selection + Direct-OPD
 
-```bash
-bash scripts/train_justrl_qwen_ta_top10.sh
-```
-
-The launcher keeps the existing JustRL teacher/reference pair, Direct-OPD reward,
-policy loss, anchor-KL term, adaptive KL controller and loss reduction. It replaces
-the position selector with the teachability score from
-[TA-OPD, Section 4](https://arxiv.org/abs/2605.26844). The default is top-16 candidate
-support and a 10% position budget; both are configurable:
+Enable the teachability selector from [TA-OPD, Section 4](https://arxiv.org/abs/2605.26844)
+through the shared launcher. `LOG_PROB_TOP_K` and `JS_TOP_FRACTION` set candidate
+support and the position budget.
 
 ```bash
-LOG_PROB_TOP_K=32 JS_TOP_FRACTION=0.05 \
-bash scripts/train_justrl_qwen_ta_top10.sh
+EXPERIMENT_NAME=justrl_qwen3_1p7b_ta_rho0.10_k16 \
+JS_TOKEN_FILTER_ENABLED=True TOKEN_SELECTION_SCORE=teachability JS_TOKEN_SELECTION_AGGREGATION=rollout-agg \
+JS_TOKEN_SELECTION_MODE=relative LOG_PROB_TOP_K=16 JS_TOP_FRACTION=0.10 \
+bash scripts/train_s2d_opd.sh
 ```
 
 For each response position, the selector computes:
@@ -200,11 +196,10 @@ launcher requires `TOKEN_SELECTION_SCORE=teachability`,
 `JS_TOKEN_SELECTION_MODE=relative` (or `top_js`).
 
 `ta/disagreement_*`, `ta/compatibility_*`, `ta/score_*`, and
-`ta/selected_fraction` report rollout-wide selector statistics. Existing
-teacher/reference divergence diagnostics retain their original meaning.
-The experiment name includes the position budget and K by default. For matched
-selector comparisons, also match ranking scope/budget allocation: the existing
-JSD top-10% launcher selects per response, whereas TA selects over the rollout.
+`ta/selected_fraction` report rollout-wide selector statistics.
+For matched selector comparisons, also match ranking scope and budget allocation.
+The default JSD setting ranks positions within each response, while the TA example
+ranks across the rollout.
 
 ## Held-out evaluation
 

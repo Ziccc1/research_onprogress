@@ -14,18 +14,27 @@
 
 """Transaction and checkpoint wiring for the actor-only Dense Direct-OPD arms."""
 
+import json
 import os
 import random
 import warnings
+from math import isfinite
 from pathlib import Path
 from time import monotonic
+from uuid import uuid4
 
 import numpy as np
 import torch
 
-from .direct_opd_metrics import training_research_metrics
-from .direct_opd_pilot import frozen_from_batch, worker_role, write_failed_batch
-from .direct_opd_scoring import configured_scorer, prepare_dense_reward, score_rollout
+from .direct_opd_config import worker_role
+from .direct_opd_metrics import stable_prompt_key, training_research_metrics
+from .direct_opd_scoring import (
+    FrozenRollout,
+    TeacherRPCError,
+    configured_scorer,
+    prepare_dense_reward,
+    score_rollout,
+)
 from .direct_opd_update import (
     CHECKPOINT_MANIFEST,
     SCORED_PAYLOAD_FIELDS,
@@ -41,6 +50,107 @@ from .direct_opd_update import (
     publish_initial_checkpoint,
     verify_checkpoint_manifest,
 )
+
+
+def frozen_from_batch(batch):
+    tokens = batch.batch
+    return FrozenRollout(
+        tuple([dict(message) for message in row] for row in batch.non_tensor_batch["raw_prompt"]),
+        tokens["responses"].detach().cpu(),
+        tokens["response_mask"].detach().cpu().bool(),
+        tokens["student_top_k_ids"].detach().cpu(),
+        tokens["student_top_k_log_probs"].detach().float().cpu(),
+    )
+
+
+def _finite(value):
+    return value if isfinite(value) else None
+
+
+def scoring_records(report, rollout, prompt_ids, *, required_pairs=None):
+    q = rollout.student_q
+    for key, pairs in report.items():
+        b, t, j, token_id = key.batch, key.state, key.rank, key.student_token_id
+        shifts = [result["shift"] for result in pairs.values()]
+        complete = required_pairs is None or pairs.keys() == required_pairs
+        yield {
+            "kind": "candidate",
+            "prompt": prompt_ids[b],
+            "coordinate": (b, t, j, token_id),
+            "q": _finite(q[b, t, j].item()),
+            "student_log_prob": _finite(rollout.student_log_probs[b, t, j].item()),
+            "shift": sum(shifts) / len(shifts) if complete and all(value is not None for value in shifts) else None,
+            "pairs": pairs,
+        }
+
+
+def _write(stream, row):
+    stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
+
+
+def _write_rpc_failure(stream, exc):
+    for rank, rows in sorted(exc.rank_replies.items()):
+        for row in rows:
+            _write(
+                stream,
+                {
+                    "kind": "teacher_rank_partial",
+                    "pair": exc.pair,
+                    "side": exc.side,
+                    "rank": rank,
+                    "state": (row.batch, row.state),
+                    "code": exc.code,
+                    "prefix_hash": row.prefix_hash,
+                    "student_ids": row.student_ids,
+                    "teacher_ids": row.teacher_ids,
+                    "failures": row.failures,
+                    "scores": [
+                        value if failure is None else None
+                        for value, failure in zip(row.scores, row.failures, strict=True)
+                    ],
+                },
+            )
+    _write(
+        stream,
+        {
+            "kind": "teacher_rpc_failure",
+            "pair": exc.pair,
+            "side": exc.side,
+            "states": exc.states,
+            "code": exc.code,
+        },
+    )
+
+
+def response_records(rollout, prompt_ids):
+    for b, messages in enumerate(rollout.messages):
+        mask = rollout.response_mask[b]
+        yield {
+            "kind": "student_response",
+            "batch_row": b,
+            "prompt": prompt_ids[b],
+            "messages": messages,
+            "response_ids": rollout.responses[b, mask].tolist(),
+            "student_top_k_ids": rollout.topk_ids[b, mask].tolist(),
+            "student_top_k_log_probs": [
+                [_finite(value) for value in row] for row in rollout.student_log_probs[b, mask].tolist()
+            ],
+        }
+
+
+def write_failed_batch(root, step, rollout, report, exc, *, required_pairs):
+    root.mkdir(parents=True, exist_ok=True)
+    output = root / f"failed_step_{step}_{uuid4().hex}.jsonl"
+    keys = [stable_prompt_key("", messages) for messages in rollout.messages]
+    with output.open("x", encoding="utf-8") as stream:
+        for row in response_records(rollout, keys):
+            _write(stream, row)
+        for row in scoring_records(report, rollout, keys, required_pairs=required_pairs):
+            if isinstance(exc, TeacherRPCError) or any(not item["supported"] for item in row["pairs"].values()):
+                _write(stream, row)
+        if isinstance(exc, TeacherRPCError):
+            _write_rpc_failure(stream, exc)
+        _write(stream, {"kind": "terminal", "status": "failed", "step": step, "error": str(exc)})
 
 
 class DenseTraining:

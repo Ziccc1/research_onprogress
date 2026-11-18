@@ -30,7 +30,7 @@ package = ModuleType("_direct_opd_handoff")
 package.__path__ = [str(Path(__file__).resolve().parents[1] / "verl" / "workers" / "reward_model")]
 sys.modules[package.__name__] = package
 metrics = importlib.import_module(f"{package.__name__}.direct_opd_metrics")
-pilot = importlib.import_module(f"{package.__name__}.direct_opd_pilot")
+configuration = importlib.import_module(f"{package.__name__}.direct_opd_config")
 preflight = importlib.import_module(f"{package.__name__}.direct_opd_preflight")
 training = importlib.import_module(f"{package.__name__}.direct_opd_training")
 scoring = importlib.import_module(f"{package.__name__}.direct_opd_scoring")
@@ -185,18 +185,6 @@ def test_geometry_and_l2_attenuation_without_candidate_conflict():
     assert result[43] == 0.25
 
 
-def test_jsd_requires_complete_distinct_tokens_and_valid_probability():
-    a, b = [1, 2], [8, 7]
-    score = metrics.distribution_jsd([0.2, 0.4], [0.4, 0.2], (a, b), complete=True, tolerance=1e-8)
-    assert score == pytest.approx(0.2 * __import__("math").log(2 / 3) + 0.4 * __import__("math").log(4 / 3))
-    for p, paths, complete in (
-        ([0.2, 0.4], (a, [8, 8]), True),
-        ([0.9, 0.2], (a, b), True),
-        ([0.2, 0.4], (a, b), False),
-    ):
-        assert metrics.distribution_jsd(p, [0.4, 0.2], paths, complete=complete, tolerance=1e-8) is None
-
-
 def test_prompt_macro_weighting_and_missing_denominators():
     o = metrics.Observation
     result = metrics.summarize_hierarchy(
@@ -257,43 +245,9 @@ def test_official_evaluation_requires_registered_split_files_prompts_and_index_s
         metrics.validate_eval_schedule(*inputs, registration=registration)
 
 
-def test_diagnostic_keeps_partial_rows_and_distinguishes_mapping():
-    rows = [
-        dict(
-            prompt="p1",
-            coordinate=(0, 0, i, i),
-            q=1 / 16,
-            pairs={
-                p: dict(
-                    supported=i < 15,
-                    teacher_id=i if i < 15 else None,
-                    pre_failure=None,
-                    post_failure=None,
-                    failure=None,
-                    shift=1.0,
-                    pre=-4.0,
-                    post=-3.0,
-                )
-                for p in (1, 2)
-            },
-        )
-        for i in range(16)
-    ]
-    result = pilot.diagnostic_summary(rows, prompts=1, responses=1, tau=0.1, epsilon=1e-8)
-    joint = result["coverage"]["joint"]
-    assert joint["complete_prompts"] == 0
-    assert joint["alignment"]["mapping"]["dataset"]["mean"] == 15 / 16
-    assert joint["alignment"]["scoring"]["dataset"]["mean"] == 15 / 16
-    assert joint["alignment"]["unsupported_mass"]["dataset"]["mean"] == 1 / 16
-    assert result["research"][9] == "PENDING_DEFINITION"
-    assert result["research"][43] == "NO_INPUT_OR_NA"
-    assert len(result["research"]) == 43
-    assert "NaN" not in json.dumps(result, allow_nan=False)
-
-
 def test_preflight_reports_missing_assets_before_attempting_models(tmp_path, monkeypatch):
     repo = Path(__file__).resolve().parents[2]
-    config = pilot.read_config(repo / "scripts" / "direct_opd_pilot.example.json", arm="E3")
+    config = configuration.read_config(repo / "scripts" / "direct_opd_train.example.json", arm="E3")
     config["dataset"] = str(tmp_path / "nonexistent.parquet")
     for section in [
         config["student"],
@@ -303,10 +257,9 @@ def test_preflight_reports_missing_assets_before_attempting_models(tmp_path, mon
     monkeypatch.setattr(
         preflight, "verify_tokenizer_audit", lambda _: pytest.fail("missing paths must fail before loads")
     )
-    errors = preflight.preflight(config)
+    errors = preflight.preflight(config, arm="E3")
     assert sum("Local weight files missing" in error for error in errors) == 5
     assert any("dataset missing" in error for error in errors)
-    assert any("diagnostic tau" in error for error in errors)
 
 
 class MockActors:
@@ -502,16 +455,10 @@ def test_approved_manifest_rejects_changed_same_revision_weights_and_unapproved_
     model = {"revision": "test-revision", "model": str(directory), "tokenizer": str(directory)}
     data = tmp_path / "data.parquet"
     data.write_bytes(b"test data")
-    domain = tmp_path / "pilot.jsonl"
-    identity = admission.snapshot_identity(model)
-    approval, domain_rows = pilot_domain_records(identity=identity)
-    write_jsonl(domain, domain_rows)
-    domain_sha = hashlib.sha256(domain.read_bytes()).hexdigest()
     config = {
         "student": model,
         "pairs": {"1": {"pre": model, "post": model}},
         "registered_pairs": {pair: {"pre": model, "post": model} for pair in ("1", "2")},
-        "pilot_seed": 7,
         "dataset": str(data),
         "contract": "student-vocabulary-v1",
         "tokenizer_audit": {"sha256": "pinned-audit"},
@@ -528,55 +475,17 @@ def test_approved_manifest_rejects_changed_same_revision_weights_and_unapproved_
     budget = dict(
         training_seeds=[1, 2, 3], training_steps=5, max_effective_student_tokens=999, prompts_per_step=2, responses=4
     )
-    evidence = {}
-    for kind in ("fixed_domain_coverage", "numerical_parity", "resources", "pairing"):
-        path = tmp_path / f"{kind}.json"
-        sha = write(
-            path,
-            dict(
-                passed=True,
-                fixed_domain_sha256=domain_sha,
-                arm="E1",
-                contract="student-vocabulary-v1",
-                tokenizer_audit_sha256="pinned-audit",
-                expected_candidates=3200,
-                **(
-                    {
-                        "dataset_sha256": dataset_sha,
-                        "training_settings": settings,
-                        "budget": budget,
-                        "training_domain_sha256": "paired-domain",
-                        "evaluation_manifest_sha256": "e" * 64,
-                    }
-                    if kind == "pairing"
-                    else {}
-                ),
-                **(
-                    {
-                        "source_sha256": approval["source_sha256"],
-                        "pilot_run": approval["pilot_run"],
-                        "training_settings": settings,
-                        "measurements": (
-                            {f"pair_1_{side}": {"compared_candidates": 16, "max_abs_error": 1e-5, "atol": 1e-4}
-                             for side in ("pre", "post")}
-                            if kind == "numerical_parity"
-                            else {"peak_gpu_bytes": 100, "gpu_budget_bytes": 110}
-                        ),
-                    }
-                    if kind in ("numerical_parity", "resources")
-                    else {}
-                ),
-                complete_candidates=3200,
-            ),
-        )
-        evidence[kind] = {"path": path.name, "sha256": sha}
+    pairing_path = tmp_path / "pairing.json"
+    pairing = dict(
+        passed=True, dataset_sha256=dataset_sha, training_settings=settings, budget=budget,
+        training_domain_sha256="paired-domain", evaluation_manifest_sha256="e" * 64,
+    )
+    evidence = {"pairing": {"path": pairing_path.name, "sha256": write(pairing_path, pairing)}}
     monkeypatch.setattr(admission, "source_identity", lambda: "test-code")
     manifest = dict(
-        schema=4,
-        pilot_run=approval["pilot_run"],
+        schema=5,
         evaluation_manifest_sha256="e" * 64,
         training_domain_sha256="paired-domain",
-        pilot_dataset_sha256=approval["pilot_dataset_sha256"],
         arm="E1",
         approved=True,
         contract="student-vocabulary-v1",
@@ -587,10 +496,9 @@ def test_approved_manifest_rejects_changed_same_revision_weights_and_unapproved_
         dataset_sha256=dataset_sha,
         training_settings=settings,
         budget=budget,
-        fixed_domain=dict(path=domain.name, sha256=domain_sha),
         source_sha256="test-code",
         evidence=evidence,
-        artifacts=approval["artifacts"],
+        artifacts=admission.model_identities(config["student"], config["registered_pairs"]),
     )
     manifest_path = tmp_path / "acceptance.json"
     config["admission"] = dict(manifest=str(manifest_path), sha256=write(manifest_path, manifest))
@@ -599,7 +507,7 @@ def test_approved_manifest_rejects_changed_same_revision_weights_and_unapproved_
         admission.verify_training_admission(config, "E1", **params, resolved_settings={"actor": {"entropy_coeff": 1}})
     manifest["training_settings"] = {"data": {"train_prompt_offset": 7}}
     config["admission"]["sha256"] = write(manifest_path, manifest)
-    with pytest.raises(ValueError, match="evidence is not bound"):
+    with pytest.raises(ValueError, match="Pairing evidence differs"):
         admission.verify_training_admission(config, "E1", **params, resolved_settings=manifest["training_settings"])
     manifest["training_settings"] = settings
     config["admission"]["sha256"] = write(manifest_path, manifest)
@@ -633,8 +541,7 @@ def test_rank_payload_hash_binds_candidate_order_mask_and_reward():
         assert update.dense_payload_digest(changed) != original
 
 
-@pytest.mark.parametrize("pilot_only", [False, True])
-def test_loader_only_reads_the_data_needed_by_eval_or_pilot(pilot_only):
+def test_validation_only_loader_skips_training_data():
     path = Path(__file__).resolve().parents[1] / "verl" / "trainer" / "ppo" / "ray_trainer.py"
     tree = ast.parse(path.read_text(encoding="utf-8"))
     trainer = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "RayPPOTrainer")
@@ -646,8 +553,8 @@ def test_loader_only_reads_the_data_needed_by_eval_or_pilot(pilot_only):
 
     def create_rl_dataset(files, *_args, **kwargs):
         created.append(files)
-        assert files == (["pilot.parquet"] if pilot_only else ["evaluation.parquet"])
-        assert kwargs.get("is_train", True) is pilot_only
+        assert files == ["evaluation.parquet"]
+        assert kwargs["is_train"] is False
         return [1]
 
     namespace = {
@@ -663,61 +570,24 @@ def test_loader_only_reads_the_data_needed_by_eval_or_pilot(pilot_only):
 
     instance = SimpleNamespace(
         config=SimpleNamespace(
-            trainer=Config(val_only=not pilot_only, total_epochs=1, total_training_steps=1),
+            trainer=Config(val_only=True, total_epochs=1, total_training_steps=1),
             actor_rollout_ref=SimpleNamespace(actor={}, critic={}),
             critic=Config(),
             data=Config(
-                train_files=["pilot.parquet" if pilot_only else "missing.parquet"],
-                val_files=["unreadable.parquet" if pilot_only else "evaluation.parquet"],
+                train_files=["missing.parquet"],
+                val_files=["evaluation.parquet"],
                 val_batch_size=None,
                 train_batch_size=1,
                 dataloader_num_workers=0,
             ),
         ),
-        direct_opd_pilot={} if pilot_only else None,
         direct_opd_training=None,
         tokenizer=None,
         processor=None,
     )
-    if pilot_only:
-        instance.config = Config(**vars(instance.config))
-    namespace["_create_dataloader"](instance, None, None, object(), object() if pilot_only else None)
-    if pilot_only:
-        assert created == [["pilot.parquet"]] and instance.val_dataloader is None
-    else:
-        assert created == [["evaluation.parquet"]] and instance.train_dataloader is None
-        assert instance.total_training_steps == 0
-
-
-def test_missing_state_is_visible_in_mechanism_denominator():
-    rows = []
-    for state in (0, 1):
-        for rank in range(16):
-            rows.append(
-                {
-                    "prompt": "p",
-                    "coordinate": [0, state, rank, rank],
-                    "q": 1 / 16,
-                    "pairs": {
-                        p: {
-                            "teacher_id": rank,
-                            "pre_failure": None,
-                            "post_failure": None,
-                            "failure": None,
-                            "supported": state == 0,
-                            "pre": -10.0,
-                            "post": -9.0,
-                            "shift": 1.0,
-                        }
-                        for p in (1, 2)
-                    },
-                }
-            )
-    summary = pilot.diagnostic_summary(rows, prompts=1, responses=1, tau=0.1, epsilon=1e-8)
-    result = summary["summaries"]["1.pair1"]["response"]["p"]["0"]
-    assert result["valid"] == 1 and result["total"] == 2 and result["na_ratio"] == 0.5
-    assert summary["coverage"]["joint"]["alignment"]["mapping"]["dataset"]["mean"] == 1
-    assert summary["coverage"]["joint"]["alignment"]["scoring"]["dataset"]["mean"] == 0.5
+    namespace["_create_dataloader"](instance, None, None, object(), None)
+    assert created == [["evaluation.parquet"]] and instance.train_dataloader is None
+    assert instance.total_training_steps == 0
 
 
 @pytest.mark.parametrize(
@@ -746,151 +616,8 @@ def test_baseline_guard_rejects_runtime_bypass(group, setting, value):
         admission.require_baseline_runtime(config)
 
 
-def pilot_domain_records(*, varied_lengths=False, identity=None):
-    approval = {
-        "contract": "student-vocabulary-v1",
-        "source_sha256": "test-code",
-        "tokenizer_audit_sha256": "pinned-audit",
-        "max_input_tokens": 512,
-        "teacher_micro_batch_size": 1,
-        "pilot_dataset_sha256": "pinned-pilot-data",
-    }
-    roles = ("student", "pair_1_pre", "pair_1_post", "pair_2_pre", "pair_2_post")
-    identity = {"snapshot_sha256": "pinned-model"} if identity is None else identity
-    sampling = {"n": 1, "temperature": 0.7, "max_tokens": 512}
-    approval["artifacts"] = dict.fromkeys(roles, identity)
-    approval["pilot_run"] = {
-        "seed": 7, "generation_settings": sampling, "rank_counts": dict.fromkeys(roles, 1), "eos_token_ids": [42, 43],
-    }
-    rows = [{
-        "kind": "run", "seed": 7, "eos_token_ids": [42, 43], **approval,
-        "generation_settings": dict(sampling),
-        "load_receipts": {role: [[0, identity["snapshot_sha256"], "tokenizer", "config"]] for role in roles},
-    }]
-    candidates = []
-    for b in range(200):
-        messages = [{"role": "user", "content": f"Question {b // 4}"}]
-        key = metrics.stable_prompt_key("math", messages)
-        generated = [7, 8, 43, 99] if varied_lengths and b == 0 else [7]
-        valid = generated[:-1] if len(generated) > 1 else generated
-        rows.append(
-            {
-                "kind": "student_response",
-                "batch_row": b,
-                "sample_index": b,
-                "request_seed": 7 + b,
-                "data_source": "math",
-                "messages": messages,
-                "prompt": key,
-                "response_ids": valid,
-                "generated_token_count": len(generated),
-                "generated_token_ids": generated,
-                "student_top_k_ids": [list(range(16)) for _ in valid],
-                "student_top_k_log_probs": [[-4.0] * 16 for _ in valid],
-            }
-        )
-        for t, j in ((t, j) for t in range(len(valid)) for j in range(16)):
-            candidates.append(
-                {
-                    "kind": "candidate",
-                    "prompt": key,
-                    "coordinate": [b, t, j, j],
-                    "student_log_prob": -4.0,
-                    "q": 1 / 16,
-                    "pairs": {
-                        str(pair): {
-                            "supported": True,
-                            "teacher_id": j,
-                            "prefix_hash": "p",
-                            "pre": -4.0,
-                            "post": -3.0,
-                            "shift": 1.0,
-                        }
-                        for pair in (1, 2)
-                    },
-                }
-            )
-    coverage = {
-        "planned_prompts": 50,
-        "planned_responses": 200,
-        "complete_prompts": 50,
-        "complete_responses": 200,
-        "expected_candidates": len(candidates),
-        "complete_candidates": len(candidates),
-        "observed_states": len(candidates) // 16,
-        "complete_states": len(candidates) // 16,
-    }
-    rows.extend(candidates)
-    rows.append({"kind": "summary", "summary": {"coverage": {scope: dict(coverage) for scope in ("1", "2", "joint")}}})
-    rows.append({"kind": "terminal", "status": "complete"})
-    return approval, rows
-
-
 def write_jsonl(path, rows):
     path.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
-
-
-@pytest.mark.parametrize(
-    "defect",
-    [
-        "summary_only",
-        "missing",
-        "duplicate",
-        "reordered",
-        "not_finite",
-        "missing_side",
-        "wrong_shift",
-        "wrong_prefix",
-        "duplicate_teacher_id",
-        "wrong_seed",
-        "wrong_data",
-        "summary_mismatch",
-        "failed_terminal",
-    ],
-)
-def test_pilot_admission_reads_original_ordered_records(tmp_path, defect):
-    approval, rows = pilot_domain_records()
-    first = 201
-    if defect == "summary_only":
-        rows = [rows[0], *rows[-2:]]
-    elif defect == "missing":
-        rows.pop(first)
-    elif defect == "duplicate":
-        rows.insert(first + 1, rows[first])
-    elif defect == "reordered":
-        rows[first], rows[first + 1] = rows[first + 1], rows[first]
-    elif defect == "not_finite":
-        rows[first]["pairs"]["2"]["post"] = float("inf")
-    elif defect == "missing_side":
-        rows[first]["pairs"]["2"].pop("post")
-    elif defect == "wrong_shift":
-        rows[first]["pairs"]["2"]["shift"] = 0.8
-    elif defect == "wrong_prefix":
-        rows[first + 1]["pairs"]["2"]["prefix_hash"] = "other state"
-    elif defect == "duplicate_teacher_id":
-        rows[first + 1]["pairs"]["2"]["teacher_id"] = 0
-    elif defect == "wrong_seed":
-        rows[1]["request_seed"] += 1
-    elif defect == "wrong_data":
-        rows[0]["pilot_dataset_sha256"] = "different"
-    elif defect == "summary_mismatch":
-        rows[-2]["summary"]["coverage"]["joint"]["complete_states"] = 201
-    else:
-        rows[-1]["status"] = "failed"
-    path = tmp_path / "pilot.jsonl"
-    write_jsonl(path, rows)
-    with pytest.raises(ValueError, match="Pilot"):
-        admission._pilot_coverage(path, "E3", approval)
-
-
-def test_pilot_admits_single_pair_with_other_pair_unsupported(tmp_path):
-    approval, rows = pilot_domain_records()
-    rows[201]["pairs"]["2"]["supported"] = False
-    path = tmp_path / "pilot.jsonl"
-    write_jsonl(path, rows)
-    assert admission._pilot_coverage(path, "E1", approval)["complete_candidates"] == 3200
-    with pytest.raises(ValueError, match="Pair 2"):
-        admission._pilot_coverage(path, "E3", approval)
 
 
 def test_initial_student_reference_and_kl_estimator_are_pinned(tmp_path):
@@ -934,50 +661,6 @@ def test_formal_entry_rejects_disabling_adaptive_kl():
     admission.require_baseline_runtime(config)
     with pytest.raises(ValueError, match="requires Initial Student KL and Adaptive KL"):
         admission.require_baseline_runtime(config, formal=True)
-
-
-@pytest.mark.parametrize("defect", ["request_seed", "sampling", "eos", "missing_model", "wrong_snapshot", "wrong_rank"])
-def test_fixed_domain_rejects_invalid_observed_runtime_evidence(tmp_path, defect):
-    approval, rows = pilot_domain_records()
-    target = rows[0]["load_receipts"]
-    if defect == "request_seed":
-        rows[1]["request_seed"] = 17
-    elif defect == "sampling":
-        rows[0]["generation_settings"]["temperature"] = 1.0
-    elif defect == "eos":
-        rows[0]["eos_token_ids"] = [99]
-    elif defect == "missing_model":
-        del target["pair_2_post"]
-    elif defect == "wrong_snapshot":
-        target["pair_2_post"][0][1] = "wrong-hash"
-    else:
-        target["pair_2_post"][0][0] = 1
-    path = tmp_path / "pilot.jsonl"
-    write_jsonl(path, rows)
-    with pytest.raises(ValueError, match="Pilot response|Pilot runtime evidence|snapshot receipts|valid rollout EOS"):
-        admission._pilot_coverage(path, "E1", approval)
-
-
-@pytest.mark.parametrize("kind", ["numerical_parity", "resources"])
-def test_operational_evidence_is_bound_and_measured(kind):
-    record = {"pilot_run": {"seed": 7}, "source_sha256": "head", "training_settings": {"trainer": {"save_freq": 8}}}
-    good = (
-        {"peak_gpu_bytes": 200, "gpu_budget_bytes": 250}
-        if kind == "resources"
-        else {f"pair_1_{side}": {"compared_candidates": 16, "max_abs_error": 0.001, "atol": 0.01}
-              for side in ("pre", "post")}
-    )
-    result = {**record, "arm": "E1", "measurements": good}
-    admission.verify_operational_evidence(kind, result, record, "E1")
-    for field, incorrect in (("arm", "E2"), ("source_sha256", "old"), ("training_settings", {}), ("pilot_run", {})):
-        with pytest.raises(ValueError, match="not bound"):
-            admission.verify_operational_evidence(kind, {**result, field: incorrect}, record, "E1")
-    if kind == "resources":
-        good["peak_gpu_bytes"] = 251
-    else:
-        good["pair_1_post"]["max_abs_error"] = 0.02
-    with pytest.raises(ValueError, match="measurements failed"):
-        admission.verify_operational_evidence(kind, result, record, "E1")
 
 
 @pytest.mark.parametrize(
@@ -1129,26 +812,6 @@ def test_loaded_student_and_ref_receipts_require_matching_runtime_identity(defec
         admission.verify_student_load_receipts(actor, ref, approved, 2)
 
 
-@pytest.mark.parametrize("defect", [None, "valid_prefix", "generated_count", "q"])
-def test_pilot_varied_response_lengths_use_generated_ids_through_first_eos(tmp_path, defect):
-    approval, rows = pilot_domain_records(varied_lengths=True)
-    if defect == "valid_prefix":
-        rows[1]["response_ids"][-1] = 99
-    elif defect == "generated_count":
-        rows[1]["generated_token_count"] = 3
-    elif defect == "q":
-        rows[201]["q"] = float("nan")
-    path = tmp_path / "pilot.jsonl"
-    write_jsonl(path, rows)
-    if defect is None:
-        coverage = admission._pilot_coverage(path, "E3", approval)
-        assert coverage["observed_states"] == 202
-        assert coverage["expected_candidates"] == 202 * 16
-    else:
-        with pytest.raises(ValueError, match="Pilot"):
-            admission._pilot_coverage(path, "E3", approval)
-
-
 def test_baseline_preflight_has_no_legacy_search_budget_requirement(tmp_path, monkeypatch):
     section = tmp_path / "pinned"
     section.mkdir()
@@ -1166,7 +829,8 @@ def test_baseline_preflight_has_no_legacy_search_budget_requirement(tmp_path, mo
     )
     verified = []
     monkeypatch.setattr(preflight, "verify_tokenizer_audit", verified.append)
-    assert preflight.preflight(config) == []
+    monkeypatch.setattr(preflight, "launcher_admission", lambda cfg, arm: None)
+    assert preflight.preflight(config, arm="E1") == []
     assert verified == [config]
 
 

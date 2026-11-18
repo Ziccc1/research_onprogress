@@ -181,7 +181,7 @@ def _compute_topk_js_divergence(
 
 def _compute_token_selection_scores(
     score_type: str,
-    divergence: torch.Tensor,
+    divergence: torch.Tensor | None,
     rm_scores: torch.Tensor,
     response_mask: torch.Tensor,
     student_entropy: torch.Tensor | None = None,
@@ -194,6 +194,8 @@ def _compute_token_selection_scores(
     Entropy is the full-vocabulary entropy from the existing student forward.
     """
     if score_type == "divergence":
+        if divergence is None:
+            raise ValueError("Missing divergence for token selection")
         scores = divergence
     elif score_type == "entropy":
         if student_entropy is None:
@@ -1031,12 +1033,10 @@ class DataParallelPPOActor(BasePPOActor):
             teacher_ref_logp=teacher_ref_logp,
             valid_mask=valid_mask,
         )
-        js_divergence = _compute_topk_divergence(
-            pi_t_logp=teacher_rl_logp,
-            pi_t_ref_logp=teacher_ref_logp,
-            estimator=self.config.divergence_estimator,
-            valid_mask=valid_mask,
-        )
+        tensors = {"rm_scores": rm_scores, "delta_log_ratio": delta_log_ratio}
+        if not self.config.get("js_token_filter_enabled", False) or self.config.get("js_token_selection_mode") == "random":
+            return DataProto.from_dict(tensors=tensors)
+
         score_type = self.config.get("token_selection_score", "divergence")
         if score_type == "teachability":
             if strategy != "only_stu":
@@ -1051,33 +1051,25 @@ class DataParallelPPOActor(BasePPOActor):
             )
             # Global quantiles and ranking must wait until all worker outputs
             # have been gathered by the trainer. Reward computation is unchanged.
-            return DataProto.from_dict(
-                tensors={
-                    "rm_scores": rm_scores,
-                    "delta_log_ratio": delta_log_ratio,
-                    "js_divergence": js_divergence,
-                    "ta_disagreement": disagreement,
-                    "ta_compatibility": compatibility,
-                }
+            tensors.update(ta_disagreement=disagreement, ta_compatibility=compatibility)
+            return DataProto.from_dict(tensors=tensors)
+
+        divergence = None
+        if score_type == "divergence":
+            divergence = _compute_topk_divergence(
+                pi_t_logp=teacher_rl_logp, pi_t_ref_logp=teacher_ref_logp,
+                estimator=self.config.divergence_estimator, valid_mask=valid_mask,
             )
-        student_entropy = data.batch.get("entropys", None)
-        if student_entropy is not None:
-            student_entropy = student_entropy.to(device)
+        student_entropy = data.batch.get("entropys") if score_type == "entropy" else None
         selection_scores = _compute_token_selection_scores(
             score_type=score_type,
-            divergence=js_divergence,
+            divergence=divergence,
             rm_scores=rm_scores,
             response_mask=data.batch["response_mask"],
-            student_entropy=student_entropy,
+            student_entropy=student_entropy.to(device) if student_entropy is not None else None,
         )
-        return DataProto.from_dict(
-            tensors={
-                "rm_scores": rm_scores,
-                "delta_log_ratio": delta_log_ratio,
-                "js_divergence": js_divergence,
-                "token_selection_scores": selection_scores,
-            }
-        )
+        tensors["token_selection_scores"] = selection_scores
+        return DataProto.from_dict(tensors=tensors)
 
     def _optimizer_step(self, *, dense_commit=False):
         assert self.config.grad_clip is not None
@@ -1200,22 +1192,21 @@ class DataParallelPPOActor(BasePPOActor):
         js_token_selection_aggregation = str(
             self.config.get("js_token_selection_aggregation", "response-agg")
         )
-        if js_token_filter_enabled and "js_divergence" not in data.batch.keys():
-            raise ValueError("JS token filtering is enabled, but js_divergence is missing from the training batch")
         if js_token_filter_enabled:
-            response_mask = data.batch["response_mask"]
+            selection_response_mask = data.batch["response_mask"]
             # Existing ranking helpers are score-agnostic despite their legacy JS names.
-            js_divergence = _get_token_selection_scores(
-                data.batch, self.config.get("token_selection_score", "divergence")
-            )
-            selection_response_mask = response_mask.to(js_divergence.device)
+            if js_token_selection_mode != "random":
+                js_divergence = _get_token_selection_scores(
+                    data.batch, self.config.get("token_selection_score", "divergence")
+                )
+                selection_response_mask = selection_response_mask.to(js_divergence.device)
             if js_token_selection_aggregation == "rollout-agg" and "js_token_selection_mask" not in data.batch.keys():
                 raise ValueError("Rollout-wide TA selection requires a precomputed mask from the trainer")
             if (
                 js_token_selection_aggregation in {"batch-agg", "rollout-agg"}
                 and "js_token_selection_mask" in data.batch.keys()
             ):
-                js_token_selection_mask = data.batch["js_token_selection_mask"].to(js_divergence.device).bool()
+                js_token_selection_mask = data.batch["js_token_selection_mask"].to(selection_response_mask.device).bool()
                 if js_token_selection_mask.shape != selection_response_mask.shape:
                     raise ValueError(
                         "Precomputed js_token_selection_mask and response_mask must have the same shape: "
@@ -1331,10 +1322,7 @@ class DataParallelPPOActor(BasePPOActor):
         if self.config.use_kl_loss:
             select_keys.append("ref_log_prob")
         if js_token_filter_enabled:
-            select_keys.append("js_divergence")
             select_keys.append("js_token_selection_mask")
-            if "token_selection_scores" in data.batch.keys():
-                select_keys.append("token_selection_scores")
         # Include pre-computed IS weights if present in batch
         # Weights are computed centrally in trainer and added to batch when algorithm.rollout_is=True
         if "rollout_is_weights" in data.batch.keys():
@@ -1398,45 +1386,21 @@ class DataParallelPPOActor(BasePPOActor):
                     response_mask = model_inputs["response_mask"]
                     old_log_prob = model_inputs["old_log_probs"]
                     advantages = model_inputs["advantages"]
-                    loss_response_mask = response_mask
                     js_token_mask = None
                     if js_token_filter_enabled:
-                        js_divergence = model_inputs["js_divergence"]
                         js_token_mask = model_inputs["js_token_selection_mask"].bool()
-                        loss_response_mask = response_mask * js_token_mask.to(response_mask.dtype)
-                        valid_js = js_divergence[response_mask.bool()]
-                        selected_js = js_divergence[js_token_mask]
-                        valid_token_count = response_mask.sum().clamp_min(1)
-                        micro_batch_metrics["actor/js_token_keep_ratio"] = (
-                            loss_response_mask.sum() / valid_token_count
-                        ).detach().item()
-                        if valid_js.numel() > 0:
-                            micro_batch_metrics["actor/js_valid_mean"] = valid_js.mean().detach().item()
-                        if selected_js.numel() > 0:
-                            micro_batch_metrics["actor/js_selected_mean"] = selected_js.mean().detach().item()
-                            micro_batch_metrics["actor/js_selected_min"] = selected_js.min().detach().item()
-                        selection_scores = _get_token_selection_scores(
-                            model_inputs, self.config.get("token_selection_score", "divergence")
-                        )
-                        if response_mask.bool().any():
-                            micro_batch_metrics["actor/selection_score_valid_mean"] = (
-                                selection_scores[response_mask.bool()].mean().item()
-                            )
-                        if js_token_mask.any():
-                            micro_batch_metrics["actor/selection_score_selected_mean"] = (
-                                selection_scores[js_token_mask].mean().item()
-                            )
 
                     reward_response_mask, kl_response_mask = _split_token_loss_masks(
                         response_mask, js_token_mask, self.config.get("token_mask_scope", "both")
                     )
-                    valid_token_count = response_mask.sum().clamp_min(1)
-                    micro_batch_metrics["actor/reward_token_keep_ratio"] = (
-                        reward_response_mask.sum() / valid_token_count
-                    ).item()
-                    micro_batch_metrics["actor/kl_token_keep_ratio"] = (
-                        kl_response_mask.sum() / valid_token_count
-                    ).item()
+                    if js_token_filter_enabled:
+                        valid_token_count = response_mask.sum().clamp_min(1)
+                        micro_batch_metrics["actor/reward_token_keep_ratio"] = (
+                            reward_response_mask.sum() / valid_token_count
+                        ).item()
+                        micro_batch_metrics["actor/kl_token_keep_ratio"] = (
+                            kl_response_mask.sum() / valid_token_count
+                        ).item()
 
                     entropy_coeff = self.config.entropy_coeff
                     loss_agg_mode = self.config.loss_agg_mode
@@ -1534,7 +1498,7 @@ class DataParallelPPOActor(BasePPOActor):
                     if entropy_coeff != 0:
                         entropy_loss = agg_loss(
                             loss_mat=entropy,
-                            loss_mask=loss_response_mask,
+                            loss_mask=response_mask if js_token_mask is None else response_mask * js_token_mask,
                             loss_agg_mode=loss_agg_mode,
                         )
 

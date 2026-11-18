@@ -1,13 +1,10 @@
-"""Verify the approved fixed-domain evidence and bind it to local run artifacts."""
+"""Verify the approved Direct-OPD setup and bind it to local run artifacts."""
 
 import hashlib
 import json
 import os
-from collections import Counter
 from copy import copy
-from ctypes import c_float
 from itertools import islice
-from math import exp, isclose, isfinite
 from pathlib import Path
 
 from .direct_opd_mapping import CONTRACT, TOP_K
@@ -395,214 +392,21 @@ def training_domain_sha256(dataset, sampler, prompt_batch_size):
     return digest.hexdigest()
 
 
-def _pilot_record(stream, kind):
-    line = stream.readline()
-    record = json.loads(line) if line else {}
-    if not isinstance(record, dict) or record.get("kind") != kind:
-        raise ValueError(f"Fixed-domain Pilot expected an ordered {kind} record")
-    return record
-
-
-def _finite_number(value):
-    return type(value) in (int, float) and isfinite(value)
-
-
-def _pilot_coverage(path, arm, approval):
-    """Recount the approved arm directly from original rollout and candidate records."""
-    scopes = {"E1": ("1", ("1",)), "E2": ("2", ("2",)), "E3": ("joint", ("1", "2"))}
-    scope, required_pairs = scopes[arm]
-    prompts = Counter()
-    sample_indices = set()
-    responses = []
-    with path.open(encoding="utf-8") as stream:
-        run = _pilot_record(stream, "run")
-        settings = (
-            "contract",
-            "tokenizer_audit_sha256",
-            "max_input_tokens",
-            "teacher_micro_batch_size",
-            "source_sha256",
-            "pilot_dataset_sha256",
-        )
-        if (
-            any(run.get(key) != approval[key] for key in settings)
-            or type(run.get("seed")) is not int
-            or not run.get("pilot_dataset_sha256")
-        ):
-            raise ValueError("Fixed-domain Pilot identity differs from the approved configuration")
-        pilot = approval.get("pilot_run") or {}
-        artifacts = approval["artifacts"]
-        receipts = run.get("load_receipts")
-        rank_counts = pilot.get("rank_counts")
-        if (
-            run["seed"] != pilot.get("seed")
-            or not isinstance(run.get("generation_settings"), dict)
-            or run["generation_settings"].get("n") != 1
-            or run["generation_settings"] != pilot["generation_settings"]
-            or not isinstance(receipts, dict)
-            or receipts.keys() != artifacts.keys()
-            or not isinstance(rank_counts, dict) or rank_counts.keys() != artifacts.keys()
-        ):
-            raise ValueError("Fixed-domain Pilot runtime evidence differs from the approved run")
-        for name, expected in artifacts.items():
-            verify_load_receipts(receipts[name], expected, rank_counts[name])
-        eos = run.get("eos_token_ids")
-        if (
-            not isinstance(eos, list) or not eos or any(type(token) is not int or token < 0 for token in eos)
-            or eos != pilot.get("eos_token_ids")
-        ):
-            raise ValueError("Fixed-domain Pilot lacks valid rollout EOS IDs")
-        eos = set(eos)
-        for b in range(200):
-            row = _pilot_record(stream, "student_response")
-            sequence = row["response_ids"]
-            topk = row["student_top_k_ids"]
-            logps = row["student_top_k_log_probs"]
-            sample = row.get("sample_index")
-            generated = row.get("generated_token_ids")
-            if (
-                not isinstance(generated, list)
-                or row.get("generated_token_count") != len(generated)
-                or any(type(token) is not int or token < 0 for token in generated)
-            ):
-                raise ValueError(f"Invalid original Pilot generation at row {b}")
-            valid_length = next((i + 1 for i, token in enumerate(generated) if token in eos), len(generated))
-            if (
-                row.get("batch_row") != b
-                or not sequence
-                or sequence != generated[:valid_length]
-                or not all(type(token) is int and token >= 0 for token in sequence)
-                or len(sequence) != len(topk)
-                or len(topk) != len(logps)
-                or type(sample) is not int
-                or not 0 <= sample < 200
-                or sample in sample_indices
-                or type(row.get("request_seed")) is not int
-                or row["request_seed"] != (pilot["seed"] + sample) % (2**31)
-                or row.get("prompt") != stable_prompt_key(row["data_source"], row["messages"])
-            ):
-                raise ValueError(f"Invalid or duplicate fixed-domain Pilot response at row {b}")
-            for ids, values in zip(topk, logps, strict=True):
-                if (
-                    len(ids) != TOP_K
-                    or len(set(ids)) != TOP_K
-                    or len(values) != TOP_K
-                    or not all(type(token) is int and token >= 0 for token in ids)
-                    or not all(_finite_number(value) for value in values)
-                ):
-                    raise ValueError(f"Invalid original Top-{TOP_K} at Pilot response {b}")
-            prompts[row["prompt"]] += 1
-            sample_indices.add(sample)
-            responses.append((row["prompt"], topk, logps))
-        if len(prompts) != 50 or any(count != 4 for count in prompts.values()):
-            raise ValueError("Fixed-domain Pilot must contain 50 prompts with four original responses each")
-
-        observed_states = 0
-        for b, (prompt, topk, logps) in enumerate(responses):
-            for t, (ids, values) in enumerate(zip(topk, logps, strict=True)):
-                observed_states += 1
-                max_logp = max(values)
-                weights = [exp(value - max_logp) for value in values]
-                total_weight = sum(weights)
-                prefixes = {}
-                seen_teacher_ids = {pair: set() for pair in required_pairs}
-                for j, (token, logp) in enumerate(zip(ids, values, strict=True)):
-                    row = _pilot_record(stream, "candidate")
-                    coordinate = [b, t, j, token]
-                    if (
-                        row.get("coordinate") != coordinate
-                        or row.get("prompt") != prompt
-                        or row.get("student_log_prob") != logp
-                        or not _finite_number(row.get("q"))
-                        or not isclose(row["q"], weights[j] / total_weight, rel_tol=2e-6, abs_tol=2**-149)
-                    ):
-                        raise ValueError(f"Missing, duplicate or reordered Pilot candidate at {coordinate}")
-                    for pair in required_pairs:
-                        score = row.get("pairs", {}).get(pair) or {}
-                        teacher_id, prefix = score.get("teacher_id"), score.get("prefix_hash")
-                        if (
-                            score.get("supported") is not True
-                            or type(teacher_id) is not int
-                            or teacher_id < 0
-                            or teacher_id in seen_teacher_ids[pair]
-                            or not isinstance(prefix, str)
-                            or not prefix
-                            or prefixes.setdefault(pair, prefix) != prefix
-                            or any(score.get(key) is not None for key in ("failure", "pre_failure", "post_failure"))
-                            or not all(_finite_number(score.get(key)) for key in ("pre", "post", "shift"))
-                            or score["shift"] != c_float(score["post"] - score["pre"]).value
-                        ):
-                            raise ValueError(f"Incomplete Pilot score for Pair {pair} at {coordinate}")
-                        seen_teacher_ids[pair].add(teacher_id)
-
-        coverage = _pilot_record(stream, "summary")["summary"]["coverage"][scope]
-        terminal = _pilot_record(stream, "terminal")
-        expected = {
-            "planned_prompts": 50,
-            "complete_prompts": 50,
-            "planned_responses": 200,
-            "complete_responses": 200,
-            "observed_states": observed_states,
-            "complete_states": observed_states,
-            "expected_candidates": observed_states * TOP_K,
-            "complete_candidates": observed_states * TOP_K,
-        }
-        if (
-            any(coverage.get(key) != value for key, value in expected.items())
-            or terminal.get("status") != "complete"
-            or stream.readline()
-        ):
-            raise ValueError("Fixed-domain Pilot summary or terminal disagrees with original records")
-    return coverage
-
-
-def verify_operational_evidence(kind, result, record, arm):
-    measured = result.get("measurements")
-    if (
-        result.get("arm") != arm
-        or result.get("source_sha256") != record["source_sha256"]
-        or result.get("training_settings") != record["training_settings"]
-        or result.get("pilot_run") != record["pilot_run"]
-        or not isinstance(measured, dict)
-    ):
-        raise ValueError(f"Acceptance evidence is not bound to the approved run: {kind}")
-    if kind == "resources":
-        peak, limit = measured.get("peak_gpu_bytes"), measured.get("gpu_budget_bytes")
-        if type(peak) is int and type(limit) is int and 0 < peak <= limit:
-            return
-    else:
-        from .direct_opd_pilot import TRAINING_PAIRS
-
-        if set(measured) == {f"pair_{pair}_{side}" for pair in TRAINING_PAIRS[arm] for side in ("pre", "post")}:
-            if all(
-                isinstance(side, dict)
-                and type(side.get("compared_candidates")) is int and side["compared_candidates"] > 0
-                and _finite_number(side.get("max_abs_error")) and _finite_number(side.get("atol"))
-                and 0 <= side["max_abs_error"] <= side["atol"]
-                for side in measured.values()
-            ):
-                return
-    raise ValueError(f"Acceptance measurements failed: {kind}")
-
-
 def verify_training_admission(config, arm, *, training_seed, training_steps, dataset, resolved_settings=None):
     declaration = config.get("admission")
     if not isinstance(declaration, dict) or not declaration.get("manifest") or not declaration.get("sha256"):
-        raise ValueError("Formal training requires a pinned approved fixed-domain acceptance manifest")
+        raise ValueError("Formal training requires a pinned approved training manifest")
     path = Path(declaration["manifest"])
     record = _json_with_hash(path, declaration["sha256"])
     if (
-        record.get("schema") != 4
+        record.get("schema") != 5
         or record.get("arm") != arm
         or record.get("approved") is not True
         or record.get("contract") != CONTRACT
         or record.get("tokenizer_audit_sha256") != (config.get("tokenizer_audit") or {}).get("sha256")
         or record.get("top_k") != TOP_K
-        or not record.get("pilot_dataset_sha256")
         or not record.get("training_domain_sha256")
         or not isinstance(record.get("training_settings"), dict)
-        or not isinstance(record.get("pilot_run"), dict)
-        or record["pilot_run"].get("seed") != config.get("pilot_seed")
         or not isinstance(record.get("evaluation_manifest_sha256"), str)
         or len(record["evaluation_manifest_sha256"]) != 64
         or any(char not in "0123456789abcdef" for char in record["evaluation_manifest_sha256"])
@@ -634,35 +438,15 @@ def verify_training_admission(config, arm, *, training_seed, training_steps, dat
     ):
         raise ValueError("Training budget or paired seeds do not match the acceptance manifest")
 
-    evidence = record["evidence"]
-    domain = record["fixed_domain"]
-    domain_path = path.parent / domain["path"]
-    if _sha256_file(domain_path) != domain["sha256"]:
-        raise ValueError("Fixed-domain rollout content differs from the acceptance manifest")
-    coverage = _pilot_coverage(domain_path, arm, record)
-    for key in ("fixed_domain_coverage", "numerical_parity", "resources", "pairing"):
-        entry = evidence[key]
-        result = _json_with_hash(path.parent / entry["path"], entry["sha256"])
-        if result.get("passed") is not True or result.get("fixed_domain_sha256") != domain["sha256"]:
-            raise ValueError(f"Acceptance evidence failed: {key}")
-        if key == "pairing" and any(
-            result.get(name) != record[name]
-            for name in (
-                "dataset_sha256", "training_domain_sha256", "budget", "training_settings", "evaluation_manifest_sha256",
-            )
-        ):
-            raise ValueError("Pairing evidence differs from the approved shared training domain or settings")
-        if key in ("numerical_parity", "resources"):
-            verify_operational_evidence(key, result, record, arm)
-        if key == "fixed_domain_coverage" and (
-            result.get("arm") != arm
-            or result.get("contract") != CONTRACT
-            or result.get("tokenizer_audit_sha256") != record["tokenizer_audit_sha256"]
-            or type(result.get("expected_candidates")) is not int
-            or result["expected_candidates"] != coverage["expected_candidates"]
-            or result.get("complete_candidates") != result["expected_candidates"]
-        ):
-            raise ValueError("Fixed-domain evidence lacks complete coverage for this arm")
+    entry = record["evidence"]["pairing"]
+    pairing = _json_with_hash(path.parent / entry["path"], entry["sha256"])
+    if pairing.get("passed") is not True or any(
+        pairing.get(name) != record[name]
+        for name in (
+            "dataset_sha256", "training_domain_sha256", "budget", "training_settings", "evaluation_manifest_sha256",
+        )
+    ):
+        raise ValueError("Pairing evidence differs from the approved shared training domain or settings")
 
     if not record["training_settings"]:
         raise ValueError("Register the shared resolved training settings")

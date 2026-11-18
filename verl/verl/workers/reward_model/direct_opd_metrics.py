@@ -339,29 +339,6 @@ def official_eval_results(prompt_keys, benchmarks, indices, correctness):
     return {key: downstream_metrics(group, range(32))[40] for key, group in prompts.items()}
 
 
-def distribution_jsd(p, q, token_ids, *, complete: bool, tolerance: float) -> float | None:
-    """JSD on disjoint one-token events plus one residual bucket per model."""
-    if tolerance < 0 or not math.isfinite(tolerance):
-        raise ValueError("Invalid probability tolerance")
-    first, second = token_ids
-    if not complete or not first or len(first) != len(second):
-        return None
-    if any(None in ids or len(set(ids)) != len(ids) for ids in token_ids):
-        return None
-    distributions = []
-    for values in (p, q):
-        v = torch.as_tensor(values, dtype=torch.float64)
-        if v.shape != (len(first),) or not torch.isfinite(v).all() or (v < 0).any() or (v > 1).any():
-            return None
-        other = 1 - v.sum().item()
-        if other < 0:
-            return None
-        distributions.append(torch.cat((v, v.new_tensor([other]))))
-    p, q = distributions
-    m = (p + q) / 2
-    return sum((v[v > 0] * (v[v > 0] / m[v > 0]).log()).sum().item() for v in (p, q)) / 2
-
-
 @dataclass(frozen=True)
 class Observation:
     prompt: str

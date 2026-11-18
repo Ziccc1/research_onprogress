@@ -1,7 +1,5 @@
 import ast
 import copy
-import json
-from enum import Enum
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -103,23 +101,3 @@ def test_eight_dp_ranks_have_unique_request_coordinates_and_seeds_per_prompt():
     assert len(set(observed)) == n_prompts * n_samples
     for prompt in range(n_prompts):
         assert len({seed for p, _, seed in observed if p == prompt}) == n_samples
-
-
-def test_pilot_sampling_record_serializes_effective_fields_separately_from_actual_seed():
-    _, record = _load_helpers(
-        "workers/rollout/vllm_rollout/vllm_rollout_spmd.py", "_serialize_sampling_field", "_pilot_sampling_record"
-    )
-    class OutputKind(Enum):
-        FINAL_ONLY = 2
-
-    params = SimpleNamespace(
-        __struct_fields__=("seed", "n", "temperature", "_all_stop_token_ids", "output_kind"),
-        seed=489,
-        n=1,
-        temperature=0.7,
-        _all_stop_token_ids={11, 5},
-        output_kind=OutputKind.FINAL_ONLY,
-    )
-    assert json.loads(record(params)) == {
-        "n": 1, "temperature": 0.7, "_all_stop_token_ids": [5, 11], "output_kind": 2,
-    }

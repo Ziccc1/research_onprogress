@@ -84,9 +84,8 @@
       ]
     }
   },
-  "dataset": "datasets/pilot-math.parquet",
-  "output": "outputs/direct_opd/pilot.jsonl",
-  "prompts": 50,
+  "dataset": "datasets/train/skywork-or1-math-dapo-original.parquet",
+  "prompts": 128,
   "responses": 4,
   "tau": null,
   "epsilon": null,
@@ -97,7 +96,6 @@
   "rpc_batch_size": 16,
   "max_input_tokens": 8192,
   "contract": "student-vocabulary-v1",
-  "pilot_seed": null,
   "teacher_micro_batch_size": 1,
   "tokenizer_audit": null
 }

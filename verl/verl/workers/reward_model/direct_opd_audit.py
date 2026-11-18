@@ -22,7 +22,7 @@ from pathlib import Path
 
 from .direct_opd_admission import _json_with_hash, _sha256_file, snapshot_identity, source_identity
 from .direct_opd_mapping import CONTRACT, TOP_K, MappingFailure, load_adapters
-from .direct_opd_pilot import read_config
+from .direct_opd_config import read_config
 from .direct_opd_scoring import plan_state
 
 ARTIFACTS = {"student", "pair_1_pre", "pair_1_post", "pair_2_pre", "pair_2_post"}
@@ -148,7 +148,6 @@ def main():
     parser.add_argument("--data-version", required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    # Audit all five snapshots before the Pilot seed and thresholds have to be registered.
     config = read_config(args.config, arm="E3")
     audit = create_tokenizer_audit(config, args.domain, args.data_version)
     with args.output.open("x", encoding="utf-8") as stream:

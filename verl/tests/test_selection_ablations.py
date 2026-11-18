@@ -97,7 +97,7 @@ def test_masks_never_select_padding_and_disabled_filter_is_dense(scope):
 def test_reward_worker_exports_selection_scores_before_entropy_cleanup(monkeypatch, score_type):
     monkeypatch.setattr(dp_actor, "get_device_id", lambda: "cpu")
     actor = object.__new__(DataParallelPPOActor)
-    actor.config = actor_config(token_selection_score=score_type)
+    actor.config = actor_config(token_selection_score=score_type, js_token_filter_enabled=True)
     data = DataProto.from_dict(
         tensors={
             "student_top_k_log_probs": torch.tensor([[[0.8, 0.2], [0.6, 0.4]]]).log(),
@@ -113,7 +113,10 @@ def test_reward_worker_exports_selection_scores_before_entropy_cleanup(monkeypat
     elif score_type == "reward_magnitude":
         expected = output.batch["rm_scores"].abs().sum(-1)
     else:
-        expected = output.batch["js_divergence"]
+        expected = dp_actor._compute_topk_divergence(
+            data.batch["teacher_on_student_log_probs"], data.batch["teacher_ref_on_student_log_probs"],
+            estimator=actor.config.divergence_estimator,
+        )
     data.batch.pop("entropys")  # The trainer later drops its diagnostic entropy tensor.
     torch.testing.assert_close(output.batch["token_selection_scores"], expected)
 
@@ -181,6 +184,9 @@ def test_real_actor_update_routes_and_normalizes_each_gradient(monkeypatch, scop
     expected_kl = 0.7 * (1 - torch.exp(torch.tensor(-0.4))) * kl_mask / kl_mask.sum()
     torch.testing.assert_close(captured["reward"], expected_reward)
     torch.testing.assert_close(captured["kl"], expected_kl)
+    if not filter_enabled:
+        assert "actor/reward_token_keep_ratio" not in metrics and "actor/kl_token_keep_ratio" not in metrics
+        return
     assert metrics["actor/reward_token_keep_ratio"][0] == pytest.approx(reward_mask.sum().item() / 5)
     assert metrics["actor/kl_token_keep_ratio"][0] == pytest.approx(kl_mask.sum().item() / 5)
 
@@ -196,7 +202,7 @@ def test_one_term_masking_requires_an_anchor():
         actor_config(js_token_filter_enabled=True, token_mask_scope="reward_only")
 
 
-def test_teachability_worker_preserves_direct_opd_reward_and_divergence(monkeypatch):
+def test_teachability_worker_preserves_dense_reward_without_divergence(monkeypatch):
     monkeypatch.setattr(dp_actor, "get_device_id", lambda: "cpu")
     actor = object.__new__(DataParallelPPOActor)
     actor.config = actor_config()
@@ -212,10 +218,14 @@ def test_teachability_worker_preserves_direct_opd_reward_and_divergence(monkeypa
         },
         meta_info={"top_k_strategy": "only_stu"},
     )
+    def unexpected_divergence(*args, **kwargs):
+        pytest.fail("Dense and teachability rewards must skip divergence")
+
+    monkeypatch.setattr(dp_actor, "_compute_topk_divergence", unexpected_divergence)
     baseline = actor.compute_delta_opd_reward(data)
-    actor.config = actor_config(token_selection_score="teachability", js_token_selection_aggregation="rollout-agg")
+    actor.config = actor_config(token_selection_score="teachability", js_token_selection_aggregation="rollout-agg", js_token_filter_enabled=True)
     ta_output = actor.compute_delta_opd_reward(data)
-    for key in ("rm_scores", "delta_log_ratio", "js_divergence"):
+    for key in ("rm_scores", "delta_log_ratio"):
         torch.testing.assert_close(ta_output.batch[key], baseline.batch[key])
     assert "token_selection_scores" not in ta_output.batch.keys()  # Normalize after gathering.
     assert ta_output.batch["ta_disagreement"].item() > 0

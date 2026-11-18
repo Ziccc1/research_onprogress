@@ -322,8 +322,7 @@ class TaskRunner:
         reward_fn = load_reward_manager(
             config, tokenizer, num_examine=0, **config.reward_model.get("reward_kwargs", {})
         )
-        pilot_only = config.get("direct_opd_pilot_config") and not config.get("direct_opd_training_arm")
-        val_reward_fn = None if pilot_only else load_reward_manager(
+        val_reward_fn = load_reward_manager(
             config, tokenizer, num_examine=1, **config.reward_model.get("reward_kwargs", {})
         )
 
@@ -345,7 +344,7 @@ class TaskRunner:
                 max_samples=config.data.get("train_max_samples", -1),
             )
             train_sampler = create_rl_sampler(config.data, train_dataset)
-        val_dataset = None if pilot_only or config.get("direct_opd_eval") else create_rl_dataset(
+        val_dataset = None if config.get("direct_opd_eval") else create_rl_dataset(
             config.data.val_files,
             config.data,
             tokenizer,

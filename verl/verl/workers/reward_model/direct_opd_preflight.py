@@ -12,19 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Validate local artifacts and Pilot configuration without loading model weights."""
+"""Validate local artifacts and training configuration without loading model weights."""
 
 import argparse
 import json
-import math
 from pathlib import Path
 
 from .direct_opd_admission import launcher_admission
 from .direct_opd_audit import verify_tokenizer_audit
-from .direct_opd_pilot import read_config
+from .direct_opd_config import read_config
 
 
-def preflight(config, *, arm=None):
+def preflight(config, *, arm):
     failures = []
     models = [config["student"], *(section[side] for section in config["pairs"].values() for side in ("pre", "post"))]
     for model in models:
@@ -38,17 +37,10 @@ def preflight(config, *, arm=None):
         ):
             failures.append(f"Local weight files missing: {model_dir}")
     if not Path(config["dataset"]).is_file():
-        failures.append(f"Pilot dataset missing: {config['dataset']}")
-    if arm is None and (config.get("tau") is None or not math.isfinite(config["tau"]) or config["tau"] < 0):
-        failures.append("Set the registered diagnostic tau")
-    if arm is None and (
-        config.get("epsilon") is None or not math.isfinite(config["epsilon"]) or config["epsilon"] <= 0
-    ):
-        failures.append("Set the registered diagnostic epsilon")
+        failures.append(f"Training dataset missing: {config['dataset']}")
     if not failures:
         try:
-            if arm is not None:
-                launcher_admission(config, arm)
+            launcher_admission(config, arm)
             verify_tokenizer_audit(config)
         except (KeyError, TypeError, ValueError, OSError) as exc:
             failures.append(f"Direct-OPD preflight failed: {exc}")
@@ -58,7 +50,7 @@ def preflight(config, *, arm=None):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("config")
-    parser.add_argument("--arm", choices=("E1", "E2", "E3"))
+    parser.add_argument("--arm", choices=("E1", "E2", "E3"), required=True)
     args = parser.parse_args()
     config = read_config(args.config, arm=args.arm)
     failures = preflight(config, arm=args.arm)

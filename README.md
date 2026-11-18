@@ -45,15 +45,14 @@ E3 使用 $e=0.5\Delta_1+0.5\Delta_2$；E1、E2 分别使用各自的单组 Shif
 
 ## 运行流程
 
-准备 Linux 运行环境、本地固定版本的模型快照、训练与 Pilot 数据，以及登记的评测 split。运行依赖包括 PyTorch、Ray、FSDP 和 vLLM。[配置示例](scripts/direct_opd_pilot.example.json)列出所需字段，[上游环境说明](docs/setup.md)用于参考依赖和数据准备。
+准备 Linux 运行环境、本地固定版本的模型快照、训练数据，以及登记的评测 split。运行依赖包括 PyTorch、Ray、FSDP 和 vLLM。[配置示例](scripts/direct_opd_train.example.json)列出所需字段，[上游环境说明](docs/setup.md)用于参考依赖和数据准备。
 
 | 阶段 | 输入与操作 | 输出或准入条件 |
 |---|---|---|
 | 1. 模型与 Tokenizer 审计 | 从示例建立配置，核验五套本地快照、控制事件和登记候选域的 Token ID 语义。 | 生成审计清单，登记文件路径与 SHA-256。 |
-| 2. 固定 Pilot | 对同一个 Student checkpoint 运行 50 个登记题目，每题 4 条响应。两组 Teacher 评分共享这些原始响应和 Top-16。 | Pilot JSONL 保存实际请求 seed、采样设置、五模型加载回执、逐侧分数、覆盖与机制摘要。有效候选分母为实际有效状态数 × 16。 |
-| 3. 正式训练 | 用相同 Student 初始化、配对 seed、数据设置和有效 Student Token Budget 运行 E1–E3。每个臂与 seed 使用独立 checkpoint 目录。 | 按臂核验 schema 4 准入证据。E1/E2 只要求各自 Pair 完整，E3 需要两个 Pair 均完整。正式运行继续逐批核验。 |
-| 4. 独立评测 | E0–E3 共用登记清单。AIME24/25 用于验证，AIME26、HMMT Nov 2025 和 HMMT Feb 2026 用作留出。入口核验 split 的文件哈希、完整题集和每题 32 个请求 seed。 | 保存逐请求结果及 Mean@32。留出使用已选定并冻结的 checkpoint。 |
-| 5. 配对比较 | 在相同预算与评测日程下比较 `E3−E1`、`E3−E2`，结合冻结 Pilot 解释来源差异、互补与抵消。 | 按题与训练 seed 保留配对关系。缺少任一训练臂时报告可用结果和缺失原因，完整 Ensemble 增益仍待验证。 |
+| 2. 正式训练 | 用相同 Student 初始化、配对 seed、数据设置和有效 Student Token Budget 运行 E1–E3。每个臂与 seed 使用独立 checkpoint 目录。 | 按臂核验 schema 5 准入证据。E1/E2 只要求各自 Pair 完整，E3 需要两个 Pair 均完整。正式运行继续逐批核验。 |
+| 3. 独立评测 | E0–E3 共用登记清单。AIME24/25 用于验证，AIME26、HMMT Nov 2025 和 HMMT Feb 2026 用作留出。入口核验 split 的文件哈希、完整题集和每题 32 个请求 seed。 | 保存逐请求结果及 Mean@32。留出使用已选定并冻结的 checkpoint。 |
+| 4. 配对比较 | 在相同预算与评测日程下比较 `E3−E1`、`E3−E2`，结合训练中的抽样指标 解释来源差异、互补与抵消。 | 按题与训练 seed 保留配对关系。缺少任一训练臂时报告可用结果和缺失原因，完整 Ensemble 增益仍待验证。 |
 
 以下命令从仓库根目录执行。
 
@@ -62,18 +61,14 @@ export PYTHON_BIN="$(command -v python)"
 export PYTHONPATH="$PWD/verl:${PYTHONPATH:-}"
 
 mkdir -p runs
-cp scripts/direct_opd_pilot.example.json runs/pilot.json
+cp scripts/direct_opd_train.example.json runs/e3.json
 
 # 先填写已登记的模型、Tokenizer 和数据路径
-"$PYTHON_BIN" -m verl.workers.reward_model.direct_opd_audit runs/pilot.json \
+"$PYTHON_BIN" -m verl.workers.reward_model.direct_opd_audit runs/e3.json \
   --domain "$AUDIT_DOMAIN" --data-version "$AUDIT_DATA_VERSION" \
   --output runs/tokenizer-audit.json
 
-# 把审计清单路径和 SHA-256 写入 runs/pilot.json
-"$PYTHON_BIN" -m verl.workers.reward_model.direct_opd_preflight runs/pilot.json
-bash scripts/direct_opd_pilot.sh runs/pilot.json
-
-# 通过准入后，设置已登记的 TRAINING_SEED 和 TOTAL_TRAINING_STEPS
+# 把审计和训练准入清单写入 runs/e3.json，并设置 TRAINING_SEED 和 TOTAL_TRAINING_STEPS
 bash scripts/direct_opd_train.sh E3 runs/e3.json
 
 # 设置 EVALUATION_SPLIT、EVALUATION_SEED、EVALUATION_MANIFEST、
@@ -105,7 +100,6 @@ bash scripts/eval.sh "$EVALUATION_MODEL_PATH"
 |---|---|
 | 每个成功训练步 | Actor 指标、各来源的加权 Shift 与 Reward、#35–37 的候选级和状态级统计，以及 Teacher 总评分与分侧 RPC 耗时。E3 可在同一步看到 Pair 1、Pair 2 和 Ensemble。 |
 | 配置的 E3 周期步 | 通过 `metrics_interval` 和 `metrics_max_states` 启用，从当前训练批抽样记录 Agreement、向量范数、余弦、Conflict、Cancellation 和 Variance。日志附有效状态数和 NA 比例。 |
-| 每次固定 Pilot | 一份 JSONL 保存原有序候选、两组 Pre/Post 与 Shift、$q$、覆盖和摘要，可复算每个状态的 16 维向量和机制指标。 |
 | 每次独立评测或 checkpoint 离线对照 | 逐请求评测 JSONL 与 #40 Mean@32。#32–34 需要冻结状态上的 checkpoint 对照，#38–39、#41–42 依登记估计器、Sample ID 和答案规则离线计算。 |
 
 本次实验入口默认写本地日志，可启用结构化文件后端。采集与复算命令见[运行手册 · 本地研究指标](docs/TRAINING_RUNBOOK.md#本地研究指标)。
@@ -114,11 +108,12 @@ bash scripts/eval.sh "$EVALUATION_MODEL_PATH"
 
 ~~~text
 scripts/
-  direct_opd_pilot.example.json    模型、审计和 Pilot 配置示例
-  direct_opd_pilot.sh              固定 rollout 诊断
+  direct_opd_train.example.json    模型、审计和正式训练配置示例
   direct_opd_train.sh              已获准的 E1–E3 训练入口
   eval.sh                         独立评测
   convert_fsdp_to_hf.sh            导出 FSDP checkpoint
+  prepare_skywork_math.py          准备训练数据
+  train_s2d_opd.sh                 训练和评测共用启动器
 verl/
   tests/                          CPU/Mock 回归与准入测试
   verl/trainer/                   Hydra 入口及训练 Driver
@@ -139,13 +134,13 @@ research/
 | 文档 | 查什么 |
 |---|---|
 | [方法规范 · 当前活动方法](research/METHOD_SPECIFICATION.md#当前活动方法student-vocabulary-v1) | Teacher 上下文和候选事件、Policy Shift、Reward 张量与 Dense 更新。 |
-| [实验协议 · 当前协议](docs/EXPERIMENT_PROTOCOL.md#当前协议正式准入-schema-4) | 审计、固定 Pilot、条件准入、E0–E3、登记评测及配对比较。 |
-| [运行手册](docs/TRAINING_RUNBOOK.md) | 启动命令、配置示例、schema 4 工件、checkpoint 恢复和本地离线指标。 |
+| [实验协议 · 当前协议](docs/EXPERIMENT_PROTOCOL.md#当前协议正式准入-schema-5) | 审计、条件准入、E0–E3、登记评测及配对比较。 |
+| [运行手册](docs/TRAINING_RUNBOOK.md) | 启动命令、配置示例、schema 5 工件、checkpoint 恢复和本地离线指标。 |
 | [指标字典](docs/METRIC_DICTIONARY.md) | 全部 43 项正式编号、精确定义、Core / Secondary、分母、阈值和待确认项。 |
 
 ## 验证状态
 
-当前代码已通过 148 项定向 CPU/Mock 回归测试。真实五模型 Pilot、GPU 和八 rank 执行、目标评测数据及正式训练和评测仍待服务器验收。
+八卡训练和评测仍待服务器验证。
 
 ## 研究与代码来源
 
