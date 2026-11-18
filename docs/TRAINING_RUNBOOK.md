@@ -1,5 +1,17 @@
 # 运行手册
 
+## 默认参数启动
+
+默认从 `models/<模型名>/<commit SHA>/` 加载模型，从 `datasets/train/skywork-or1-math-dapo-original.parquet` 读取训练数据。支持用 `MODEL_ROOT` 和 `TRAIN_DATASET` 环境变量指定服务器路径。
+
+~~~bash
+bash scripts/Multi-Direct-OPD.sh
+~~~
+
+默认 E3，也可以传入 E1 或 E2。每步 128 题，每题 4 条回答，默认 8 卡、seed 42、300 步。训练和验证输出上限分别为 2,048 和 32,768 token。此入口直接核对本地模型、tokenizer 和训练数据，使用步数上限和独立的 checkpoint 目录，无需填写实验配置、审计清单和准入 JSON。
+
+## 登记实验
+
 适用 student-vocabulary-v1 和训练准入 schema 5。八卡训练和正式评测仍待验证。以下命令从 S2D-OPD 根目录执行，使用同一个锁定的 Bash/Python 环境。
 
 ~~~bash

@@ -39,6 +39,36 @@ admission = importlib.import_module(f"{package.__name__}.direct_opd_admission")
 metric_report = importlib.import_module(f"{package.__name__}.direct_opd_metric_report")
 
 
+@pytest.mark.parametrize("arm,pairs", [("E1", ("1",)), ("E2", ("2",)), ("E3", ("1", "2"))])
+def test_default_config_uses_the_registered_snapshot_layout_without_manifests(arm, pairs):
+    example_path = Path(__file__).resolve().parents[2] / "scripts" / "direct_opd_train.example.json"
+    example = configuration.read_config(example_path, arm=arm)
+    config = configuration.default_training_config(
+        "models", arm=arm, student_path=example["student"]["model"],
+        dataset=example["dataset"], prompts=128, responses=4,
+    )
+    assert tuple(config["pairs"]) == pairs
+    assert all(key not in config for key in ("admission", "tokenizer_audit"))
+    for pair in pairs:
+        for side in ("pre", "post"):
+            assert config["pairs"][pair][side]["revision"] == example["pairs"][pair][side]["revision"]
+            assert Path(config["pairs"][pair][side]["model"]) == Path(example["pairs"][pair][side]["model"])
+
+
+def test_default_run_identity_changes_with_training_data(tmp_path, monkeypatch):
+    dataset = tmp_path / "train.parquet"
+    dataset.write_bytes(b"original")
+    config = {"student": {}, "pairs": {}, "dataset": str(dataset)}
+    monkeypatch.setattr(admission, "model_identities", lambda student, pairs: {"student": {"revision": "local"}})
+    monkeypatch.setattr(admission, "source_identity", lambda: "source")
+    before = admission.local_training_identity(config, training_seed=42)
+    dataset.write_bytes(b"changed")
+    after = admission.local_training_identity(config, training_seed=42)
+    assert before["dataset_sha256"] != after["dataset_sha256"]
+    assert after["model_identities"] == {"student": {"revision": "local"}}
+    assert after["max_effective_student_tokens"] is None
+
+
 def test_candidate_geometry_variants_and_zero_denominators():
     result = metrics.state_metrics([2, 0], [0, 1], [0.8, 0.2], tau=0, epsilon=1e-8, candidate_geometry=True)
     assert result[9]["pair1.hhi"] == 1

@@ -764,27 +764,36 @@ class RayPPOTrainer:
             )
         arm = self.config.get("direct_opd_training_arm")
         config_path = self.config.get("direct_opd_training_config")
-        if bool(arm) != bool(config_path):
-            raise ValueError("Specify both the Direct-OPD training arm and its configuration")
+        default_model_root = self.config.get("direct_opd_default_model_root")
+        if (config_path and default_model_root) or bool(arm) != bool(config_path or default_model_root):
+            raise ValueError("Specify a Direct-OPD training arm and either a config file or the default model root")
         if arm:
             from pathlib import Path
 
             from verl.workers.reward_model.direct_opd_admission import require_baseline_runtime, require_dense_rollout
-            from verl.workers.reward_model.direct_opd_config import read_config
+            from verl.workers.reward_model.direct_opd_config import default_training_config, read_config
 
-            self.direct_opd_arm_config = read_config(config_path, arm=arm)
             rollout = self.config.actor_rollout_ref.rollout
             actor = self.config.actor_rollout_ref.actor
-            require_dense_rollout(self.config.algorithm.get("rollout_correction"))
-            require_baseline_runtime(self.config, formal=True)
+            student_path = self.config.actor_rollout_ref.model.path
             datasets = self.config.data.train_files
             datasets = [datasets] if isinstance(datasets, str) else datasets
+            prompts = self.config.data.get("gen_batch_size", self.config.data.train_batch_size)
+            if default_model_root:
+                if len(datasets) != 1:
+                    raise ValueError("Direct-OPD uses one training Parquet file")
+                self.direct_opd_arm_config = default_training_config(
+                    default_model_root, arm=arm, student_path=student_path,
+                    dataset=datasets[0], prompts=prompts, responses=rollout.n,
+                )
+            else:
+                self.direct_opd_arm_config = read_config(config_path, arm=arm)
+            require_dense_rollout(self.config.algorithm.get("rollout_correction"))
+            require_baseline_runtime(self.config, formal=True)
             if (
-                Path(self.config.actor_rollout_ref.model.path).resolve()
-                != Path(self.direct_opd_arm_config["student"]["model"]).resolve()
+                Path(student_path).resolve() != Path(self.direct_opd_arm_config["student"]["model"]).resolve()
                 or [Path(path).resolve() for path in datasets] != [Path(self.direct_opd_arm_config["dataset"]).resolve()]
-                or self.config.data.get("gen_batch_size", self.config.data.train_batch_size)
-                != self.direct_opd_arm_config["prompts"]
+                or prompts != self.direct_opd_arm_config["prompts"]
             ):
                 raise ValueError("Actual Student snapshot, data or prompt batch differs from the registered run")
             if (
@@ -829,7 +838,11 @@ class RayPPOTrainer:
         if arm:
             from math import isfinite
 
-            from verl.workers.reward_model.direct_opd_admission import training_settings, verify_training_admission
+            from verl.workers.reward_model.direct_opd_admission import (
+                local_training_identity,
+                training_settings,
+                verify_training_admission,
+            )
             from verl.workers.reward_model.direct_opd_training import DenseTraining
 
             actor = self.config.actor_rollout_ref.actor
@@ -853,12 +866,14 @@ class RayPPOTrainer:
                 self.direct_opd_arm_config[name] = value
             static_config = OmegaConf.to_container(self.config, resolve=True)
             registered = self.direct_opd_arm_config
-            admission = verify_training_admission(
-                registered, arm, training_seed=self.config.actor_rollout_ref.rollout.get("seed", 0),
-                training_steps=trainer.total_training_steps,
-                dataset=datasets,
-                resolved_settings=training_settings(self.config),
-            )
+            training_seed = rollout.get("seed", 0)
+            if default_model_root:
+                admission = local_training_identity(registered, training_seed=training_seed)
+            else:
+                admission = verify_training_admission(
+                    registered, arm, training_seed=training_seed, training_steps=trainer.total_training_steps,
+                    dataset=datasets, resolved_settings=training_settings(self.config),
+                )
             self.direct_opd_training = DenseTraining(
                 self, registered, (static_config, registered, admission), admission=admission
             )
@@ -1443,8 +1458,10 @@ class RayPPOTrainer:
             if self.direct_opd_arm_config:
                 from verl.workers.reward_model.direct_opd_audit import verify_tokenizer_audit
                 from verl.workers.reward_model.direct_opd_config import worker_role
+                from verl.workers.reward_model.direct_opd_mapping import load_adapters
 
-                self.direct_opd_teacher_adapters = verify_tokenizer_audit(
+                prepare_adapters = load_adapters if self.config.get("direct_opd_default_model_root") else verify_tokenizer_audit
+                self.direct_opd_teacher_adapters = prepare_adapters(
                     self.direct_opd_arm_config, live_student=self.tokenizer,
                 )
                 del self.resource_pool_to_cls[resource_pool][str(Role.RewardModel)]

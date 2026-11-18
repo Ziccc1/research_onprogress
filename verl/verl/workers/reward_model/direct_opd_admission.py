@@ -275,6 +275,20 @@ def source_identity():
     return _hash_json({path.relative_to(root).as_posix(): _sha256_file(path) for path in files})
 
 
+def local_training_identity(config, *, training_seed):
+    """Bind checkpoint recovery to the actual inputs of a default run."""
+    identities = model_identities(config["student"], config["pairs"])
+    return {
+        "training_seed": training_seed,
+        "max_effective_student_tokens": None,
+        "training_domain_sha256": None,
+        "student_identity": identities["student"],
+        "model_identities": identities,
+        "dataset_sha256": _sha256_file(Path(config["dataset"])),
+        "source_sha256": source_identity(),
+    }
+
+
 def verify_tokenizer_binding(section):
     model, tokenizer = Path(section["model"]), Path(section["tokenizer"])
     loaded = _tokenizer_files(_snapshot_files(model))

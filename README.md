@@ -1,4 +1,4 @@
-# firstexperiment
+# Multi-Direct-OPD
 
 本次实验研究两组 Teacher 的 RL-induced Policy Shift 是否互补，以及固定等权融合能否改善 Student 的迁移效果。训练方法采用 Dense Token-level Direct-OPD，训练与评测代码基于 S2D-OPD。
 
@@ -44,6 +44,14 @@ $$
 E3 使用 $e=0.5\Delta_1+0.5\Delta_2$；E1、E2 分别使用各自的单组 Shift。候选级训练 Reward 是 $\operatorname{stopgrad}(q\odot e)$。候选 ID、$q$、Shift 和 Reward 对齐在 `[B,T,16]`，有效响应 mask 为 `[B,T]`。不同 Pair 共享原始消息与历史，同组 Pre/Post 共享完全相同的 Teacher 前缀；跨组模板与内部 Token 序列可能不同。
 
 ## 运行流程
+
+模型快照和训练 Parquet 就位后，可从仓库根目录按默认参数启动 E3。脚本直接校验本地模型和 tokenizer。E1、E2 可作为脚本的第一个参数传入。
+
+~~~bash
+bash scripts/Multi-Direct-OPD.sh
+~~~
+
+此入口默认每步 128 题、每题生成 4 条回答，seed 为 42，训练上限为 300 步。训练和验证输出上限分别为 2,048 和 32,768 token。下方是需要登记配置和评测清单的实验流程。
 
 准备 Linux 运行环境、本地固定版本的模型快照、训练数据，以及登记的评测 split。运行依赖包括 PyTorch、Ray、FSDP 和 vLLM。[配置示例](scripts/direct_opd_train.example.json)列出所需字段，[上游环境说明](docs/setup.md)用于参考依赖和数据准备。
 
@@ -108,6 +116,7 @@ bash scripts/eval.sh "$EVALUATION_MODEL_PATH"
 
 ~~~text
 scripts/
+  Multi-Direct-OPD.sh             使用默认参数启动 E1–E3
   direct_opd_train.example.json    模型、审计和正式训练配置示例
   direct_opd_train.sh              已获准的 E1–E3 训练入口
   eval.sh                         独立评测

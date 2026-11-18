@@ -137,6 +137,9 @@ fi
 if [ -n "${DIRECT_OPD_TRAINING_CONFIG:-}" ]; then
   DIRECT_OPD_OVERRIDES+=(+direct_opd_training_config="${DIRECT_OPD_TRAINING_CONFIG}")
 fi
+if [ -n "${DIRECT_OPD_DEFAULT_MODEL_ROOT:-}" ]; then
+  DIRECT_OPD_OVERRIDES+=(+direct_opd_default_model_root="${DIRECT_OPD_DEFAULT_MODEL_ROOT}")
+fi
 if [ -n "${DIRECT_OPD_TRAINING_ARM:-}" ]; then
   DIRECT_OPD_OVERRIDES+=(+direct_opd_training_arm="${DIRECT_OPD_TRAINING_ARM}")
 fi
