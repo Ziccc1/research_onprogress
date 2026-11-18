@@ -785,6 +785,7 @@ class RayPPOTrainer:
                 self.direct_opd_arm_config = default_training_config(
                     default_model_root, arm=arm, student_path=student_path,
                     dataset=datasets[0], prompts=prompts, responses=rollout.n,
+                    periodic_metrics=self.config.get("direct_opd_periodic_metrics"),
                 )
             else:
                 self.direct_opd_arm_config = read_config(config_path, arm=arm)

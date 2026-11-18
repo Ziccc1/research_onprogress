@@ -27,10 +27,33 @@ def worker_role(pair, side):
     return f"direct_opd_pair_{pair}_{side}"
 
 
-def default_training_config(model_root, *, arm, student_path, dataset, prompts, responses):
+def validate_periodic_metrics(config):
+    interval = config.get("metrics_interval", 0)
+    max_states = config.get("metrics_max_states", 0)
+    if (
+        type(interval) is not int or interval < 0 or type(max_states) is not int or max_states < 0
+        or bool(interval) != bool(max_states)
+    ):
+        raise ValueError("Enable periodic metrics using positive metrics_interval and metrics_max_states")
+    tau, epsilon = config.get("tau"), config.get("epsilon")
+    if interval and (
+        type(tau) not in (int, float) or not math.isfinite(tau) or tau < 0
+        or type(epsilon) not in (int, float) or not math.isfinite(epsilon) or epsilon <= 0
+    ):
+        raise ValueError("Periodic research metrics require the registered tau and epsilon")
+
+
+def default_training_config(model_root, *, arm, student_path, dataset, prompts, responses, periodic_metrics=None):
     """Use the default snapshots without reading an experiment manifest."""
     if arm not in TRAINING_PAIRS:
         raise ValueError("Training arm must be E1, E2, or E3")
+    settings = dict(periodic_metrics or {})
+    if settings:
+        if arm != "E3" or settings.keys() != {"metrics_interval", "metrics_max_states", "tau", "epsilon"}:
+            raise ValueError("Default periodic metrics require all four research options on E3")
+        validate_periodic_metrics(settings)
+        if settings["metrics_interval"] == 0:
+            raise ValueError("Default periodic metrics require a positive interval")
     root = Path(model_root)
 
     def snapshot(path):
@@ -77,6 +100,7 @@ def default_training_config(model_root, *, arm, student_path, dataset, prompts, 
         "rpc_timeout": 120,
         "rpc_batch_size": 16,
         "teacher_micro_batch_size": 1,
+        **settings,
     }
 
 
@@ -96,19 +120,7 @@ def read_config(filename, *, arm):
             raise ValueError(f"Require positive integer {key}")
     if not math.isfinite(config["rpc_timeout"]) or config["rpc_timeout"] <= 0:
         raise ValueError("Require a positive scoring timeout")
-    interval = config.get("metrics_interval", 0)
-    max_states = config.get("metrics_max_states", 0)
-    if (
-        type(interval) is not int or interval < 0 or type(max_states) is not int or max_states < 0
-        or bool(interval) != bool(max_states)
-    ):
-        raise ValueError("Enable periodic metrics using positive metrics_interval and metrics_max_states")
-    tau, epsilon = config.get("tau"), config.get("epsilon")
-    if interval and (
-        type(tau) not in (int, float) or not math.isfinite(tau) or tau < 0
-        or type(epsilon) not in (int, float) or not math.isfinite(epsilon) or epsilon <= 0
-    ):
-        raise ValueError("Periodic research metrics require the registered tau and epsilon")
+    validate_periodic_metrics(config)
     config["registered_pairs"] = config["pairs"]
     config["pairs"] = {pair: config["pairs"][pair] for pair in TRAINING_PAIRS[arm]}
     return config
