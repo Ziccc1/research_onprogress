@@ -48,13 +48,9 @@ E3 使用 $e=0.5\Delta_1+0.5\Delta_2$；E1、E2 分别使用各自的单组 Shif
 模型快照和训练 Parquet 就位后，可从仓库根目录按默认参数启动 E3。脚本直接校验本地模型和 tokenizer。E1、E2 可作为脚本的第一个参数传入。
 
 ~~~bash
-bash scripts/Multi-Direct-OPD.sh prepare-data --input "$RAW_TRAIN_DATASET" --output "$TRAIN_DATASET"
-bash scripts/Multi-Direct-OPD.sh E1
-bash scripts/Multi-Direct-OPD.sh E2
-bash scripts/Multi-Direct-OPD.sh E3
+bash scripts/Multi-Direct-OPD.sh
 ~~~
 
-转换一次训练集，三组共享输出 Parquet。默认入口的 E3 可按[运行手册](docs/TRAINING_RUNBOOK.md#默认参数启动)设置周期采集，输出 Agreement、向量范数和方向等机制指标。E3 相对两条单组对照的解题收益使用独立评测比较。
 此入口默认每步 128 题、每题生成 4 条回答，seed 为 42，训练上限为 300 步。训练和验证输出上限分别为 2,048 和 32,768 token。下方是需要登记配置和评测清单的实验流程。
 
 准备 Linux 运行环境、本地固定版本的模型快照、训练数据，以及登记的评测 split。运行依赖包括 PyTorch、Ray、FSDP 和 vLLM。[配置示例](scripts/direct_opd_train.example.json)列出所需字段，[上游环境说明](docs/setup.md)用于参考依赖和数据准备。

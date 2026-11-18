@@ -5,26 +5,10 @@
 默认从 `models/<模型名>/<commit SHA>/` 加载模型，从 `datasets/train/skywork-or1-math-dapo-original.parquet` 读取训练数据。支持用 `MODEL_ROOT` 和 `TRAIN_DATASET` 环境变量指定服务器路径。
 
 ~~~bash
-bash scripts/Multi-Direct-OPD.sh prepare-data --input "$RAW_TRAIN_DATASET" --output "$TRAIN_DATASET"
-bash scripts/Multi-Direct-OPD.sh E1
-bash scripts/Multi-Direct-OPD.sh E2
-bash scripts/Multi-Direct-OPD.sh E3
+bash scripts/Multi-Direct-OPD.sh
 ~~~
-
-数据转换模式调用现有 Skywork 转换器并退出，三个训练臂使用同一份转换后的 Parquet。
 
 默认 E3，也可以传入 E1 或 E2。每步 128 题，每题 4 条回答，默认 8 卡、seed 42、300 步。训练和验证输出上限分别为 2,048 和 32,768 token。此入口直接核对本地模型、tokenizer 和训练数据，使用步数上限和独立的 checkpoint 目录，无需填写实验配置、审计清单和准入 JSON。
-
-如果本轮 E3 需要 Agreement 和向量统计，将 E3 启动命令替换为：
-
-~~~bash
-DIRECT_OPD_METRICS_INTERVAL=20 DIRECT_OPD_METRICS_MAX_STATES=128 \
-  DIRECT_OPD_METRICS_TAU="${APPROVED_TAU:?Set the registered Active threshold}" \
-  DIRECT_OPD_METRICS_EPSILON="${APPROVED_EPSILON:?Set the registered near-zero tolerance}" \
-  bash scripts/Multi-Direct-OPD.sh E3
-~~~
-
-这里示例每 20 步从当前 E3 批抽最多 128 个有效状态。间隔和样本上限只影响日志采集；阈值和近零容差使用已登记值。训练日志在 `research/periodic/*` 下记录抽样状态均值、有效数和 NA 比例。独立评测用于比较 E0–E3 的下游成绩，详见下文的 Evaluation 章节。
 
 ## 登记实验
 

@@ -1,17 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-repo=$(cd "$(dirname "$0")/.." && pwd)
-cd "$repo"
-export PYTHON_BIN=${PYTHON_BIN:-$(command -v python)}
-
-if [ "${1:-}" = "prepare-data" ]; then
-  shift
-  exec "$PYTHON_BIN" scripts/prepare_skywork_math.py "$@"
-fi
-
 if [ "$#" -gt 1 ]; then
-  printf '%s\n' 'Usage: bash scripts/Multi-Direct-OPD.sh [E1|E2|E3] | prepare-data --input RAW --output TRAIN' >&2
+  printf '%s\n' 'Usage: bash scripts/Multi-Direct-OPD.sh [E1|E2|E3]' >&2
   exit 2
 fi
 case "${1:-E3}" in
@@ -19,6 +10,9 @@ case "${1:-E3}" in
   *) printf '%s\n' 'Choose training arm E1, E2, or E3' >&2; exit 2 ;;
 esac
 
+repo=$(cd "$(dirname "$0")/.." && pwd)
+cd "$repo"
+export PYTHON_BIN=${PYTHON_BIN:-$(command -v python)}
 export MODEL_ROOT="${MODEL_ROOT:-$repo/models}"
 export ACTOR_MODEL_PATH="${ACTOR_MODEL_PATH:-$MODEL_ROOT/Qwen3-1.7B/70d244cc86ccca08cf5af4e1e306ecf908b1ad5e}"
 export DIRECT_OPD_DEFAULT_MODEL_ROOT="$MODEL_ROOT"

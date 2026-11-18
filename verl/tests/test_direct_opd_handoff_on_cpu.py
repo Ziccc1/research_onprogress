@@ -49,38 +49,10 @@ def test_default_config_uses_the_registered_snapshot_layout_without_manifests(ar
     )
     assert tuple(config["pairs"]) == pairs
     assert all(key not in config for key in ("admission", "tokenizer_audit"))
-    assert "metrics_interval" not in config
     for pair in pairs:
         for side in ("pre", "post"):
             assert config["pairs"][pair][side]["revision"] == example["pairs"][pair][side]["revision"]
             assert Path(config["pairs"][pair][side]["model"]) == Path(example["pairs"][pair][side]["model"])
-
-
-def test_default_e3_periodic_settings_only_add_observation_fields():
-    inputs = dict(arm="E3", student_path="models/student/revision", dataset="train.parquet", prompts=128, responses=4)
-    baseline = configuration.default_training_config("models", **inputs)
-    periodic = {"metrics_interval": 20, "metrics_max_states": 128, "tau": 0.1, "epsilon": 1e-8}
-    enabled = configuration.default_training_config("models", periodic_metrics=periodic, **inputs)
-    assert enabled == {**baseline, **periodic}
-
-
-@pytest.mark.parametrize(
-    ("arm", "override", "match"),
-    [
-        ("E1", {}, "on E3"),
-        ("E3", {"unexpected": 1}, "all four"),
-        ("E3", {"metrics_interval": 0, "metrics_max_states": 0}, "positive interval"),
-        ("E3", {"metrics_max_states": 0}, "positive metrics_interval"),
-        ("E3", {"tau": None}, "registered tau"),
-    ],
-)
-def test_default_arm_rejects_invalid_periodic_settings(arm, override, match):
-    periodic = {"metrics_interval": 20, "metrics_max_states": 128, "tau": 0.1, "epsilon": 1e-8, **override}
-    with pytest.raises(ValueError, match=match):
-        configuration.default_training_config(
-            "models", arm=arm, student_path="models/student/revision", dataset="train.parquet",
-            prompts=128, responses=4, periodic_metrics=periodic,
-        )
 
 
 def test_default_run_identity_changes_with_training_data(tmp_path, monkeypatch):

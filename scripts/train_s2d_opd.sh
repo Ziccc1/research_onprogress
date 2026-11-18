@@ -140,19 +140,6 @@ fi
 if [ -n "${DIRECT_OPD_DEFAULT_MODEL_ROOT:-}" ]; then
   DIRECT_OPD_OVERRIDES+=(+direct_opd_default_model_root="${DIRECT_OPD_DEFAULT_MODEL_ROOT}")
 fi
-if [ -n "${DIRECT_OPD_METRICS_INTERVAL:-}${DIRECT_OPD_METRICS_MAX_STATES:-}${DIRECT_OPD_METRICS_TAU:-}${DIRECT_OPD_METRICS_EPSILON:-}" ]; then
-  if [ -z "${DIRECT_OPD_DEFAULT_MODEL_ROOT:-}" ] || [ "${DIRECT_OPD_TRAINING_ARM:-}" != "E3" ]; then
-    printf '%s\n' 'Periodic metrics environment options require the default E3 launcher.' >&2
-    exit 2
-  fi
-  : "${DIRECT_OPD_METRICS_INTERVAL:?Set the periodic metrics interval}"
-  : "${DIRECT_OPD_METRICS_MAX_STATES:?Set the maximum sampled states per interval}"
-  : "${DIRECT_OPD_METRICS_TAU:?Set the registered Active threshold}"
-  : "${DIRECT_OPD_METRICS_EPSILON:?Set the registered near-zero tolerance}"
-  DIRECT_OPD_OVERRIDES+=(
-    "+direct_opd_periodic_metrics={metrics_interval:${DIRECT_OPD_METRICS_INTERVAL},metrics_max_states:${DIRECT_OPD_METRICS_MAX_STATES},tau:${DIRECT_OPD_METRICS_TAU},epsilon:${DIRECT_OPD_METRICS_EPSILON}}"
-  )
-fi
 if [ -n "${DIRECT_OPD_TRAINING_ARM:-}" ]; then
   DIRECT_OPD_OVERRIDES+=(+direct_opd_training_arm="${DIRECT_OPD_TRAINING_ARM}")
 fi
