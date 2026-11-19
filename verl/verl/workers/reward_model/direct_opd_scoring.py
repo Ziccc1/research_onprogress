@@ -164,12 +164,19 @@ def score_teacher_states(model, plans, *, device, max_input_tokens, micro_batch_
         columns = torch.arange(width, device=device).expand_as(inputs)
         last = torch.tensor(lengths, device=device) - 1
         attention = columns <= last[:, None]
-        raw = model(
-            input_ids=inputs,
-            attention_mask=attention.long(),
-            position_ids=columns.masked_fill(~attention, 0),
-            use_cache=False,
-        ).logits
+        # Teacher FSDP modules are loaded under reward_model.model.dtype=fp32 /
+        # teacher_ref_reward_model.model.dtype=fp32 by default. FlashAttention
+        # only supports fp16/bf16, so we run the forward under autocast bf16
+        # regardless of the loaded model dtype. Logits are cast back to fp32
+        # below for stable log_softmax. Keep the original fp32 path on CPU.
+        device_type = torch.device(device).type
+        with torch.autocast(device_type=device_type, dtype=torch.bfloat16, enabled=device_type == "cuda"):
+            raw = model(
+                input_ids=inputs,
+                attention_mask=attention.long(),
+                position_ids=columns.masked_fill(~attention, 0),
+                use_cache=False,
+            ).logits
         if raw.ndim != 3 or raw.shape[:2] != inputs.shape:
             raise ValueError("Unexpected Teacher model logits layout")
         logits = raw[torch.arange(len(chunk), device=device), last].float()
