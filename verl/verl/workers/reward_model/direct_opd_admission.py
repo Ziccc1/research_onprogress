@@ -30,6 +30,8 @@ def require_dense_rollout(correction):
 
 def require_baseline_runtime(config, *, formal=False):
     rollout = config.actor_rollout_ref.rollout
+    if rollout.get("teacher_temperature", 1.0) != 1.0:
+        raise ValueError("Student-vocabulary Teacher scoring requires teacher_temperature=1.0")
     actor = config.actor_rollout_ref.actor
     model = config.actor_rollout_ref.model
     ref = getattr(config.actor_rollout_ref, "ref", None) or {}

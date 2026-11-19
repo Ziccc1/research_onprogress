@@ -987,6 +987,13 @@ class RayPPOTrainer:
         if self.config.trainer.total_training_steps is not None:
             total_training_steps = self.config.trainer.total_training_steps
 
+        available_training_steps = len(self.train_dataloader) * self.config.trainer.total_epochs
+        if self.direct_opd_training is not None and total_training_steps > available_training_steps:
+            raise ValueError(
+                f"Dense training requests {total_training_steps} steps, but the filtered dataset and "
+                f"configured epochs provide only {available_training_steps} complete batches"
+            )
+
         self.total_training_steps = total_training_steps
         print(f"Total training steps: {self.total_training_steps}")
 
