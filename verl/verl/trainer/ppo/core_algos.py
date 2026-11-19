@@ -1150,7 +1150,7 @@ def compute_policy_loss_vanilla(
             
             # Clipfrac: Need to broadcast mask to 3D for correct calculation
             # mask: (B, T) -> (B, T, 1) broadcastable to (B, T, K)
-            mask_3d = response_mask.unsqueeze(-1)
+            mask_3d = response_mask.unsqueeze(-1).expand_as(pg_losses2)
             pg_clipfrac = verl_F.masked_mean((pg_losses2 > pg_losses1).float(), mask_3d)
             pg_clipfrac_lower = torch.tensor(0.0, device=log_prob.device) # Placeholder
     else:

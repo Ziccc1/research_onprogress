@@ -107,6 +107,8 @@ EVALUATION_SPLIT=validation EVALUATION_SEED=REGISTERED_INTEGER \
 
 ## 本地研究指标
 
+合并 PR #1 后的监控修复统一了旧 `critic/*` 日志口径。`critic/score/*` 和 `critic/rewards/*` 先对每条有效回答汇总 Token 与候选维度，再做回答间统计。Advantage/Return 的均值和极值排除 padding，保留有效零值，Advantage 标准差使用总体 SD，单个有效值的 SD 为 0。旧版同名曲线使用过不同口径，比较历史运行时需注明源码版本。`actor/pg_clipfrac` 以有效候选数作分母。
+
 训练入口默认用 console。E1–E3 每个成功提交步在本地日志记录各已启用来源的 `research/pairN/8`、`weighted_reward_state_mean`，E3 同批再记录 Ensemble。#35–37 同时输出 `research/candidate_reward/*` 和 `research/state_reward/*`，各自附有效样本数。输入为原 `q×Δ` 和 Dense mask。Candidate 口径保留有效零，State 口径先对 K 求和，两者都排除 padding。 `timing_s/direct_opd_scoring` 是 Driver 的评分总时长，含计划与 RPC。 `timing_s/direct_opd_rpc/pairN_pre|post` 是各侧各 RPC wall time 的和，含 Worker 与 Driver 收包/校验。
 
 在 E3 配置中将 `metrics_interval` 和 `metrics_max_states` 都设为已登记正整数，并填写已批准的 `tau` 与 `epsilon`，即可在指定成功步上从当前批有效状态等间隔抽样，记录 `research/periodic/*` 的均值、有效状态数和 NA 比例。默认两个参数都为 0。在线样本随当前 Student 变化，#9/#11/#14 的正式定义仍待确认。

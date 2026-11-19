@@ -101,9 +101,15 @@ def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str,
             - prompt_length/mean, max, min, clip_ratio: Statistics about prompt lengths
             - num_turns/mean, max, min: Statistics about the number of multi-turn conversations
     """
-    sequence_score = batch.batch["token_level_scores"].sum(-1)
-    sequence_reward = batch.batch["token_level_rewards"].sum(-1)
-    sequence_true_reward = batch.batch["true_reward_score"].sum(-1)
+    response_mask = batch.batch["response_mask"].bool()
+    sequence_totals = {}
+    for name in ("token_level_scores", "token_level_rewards", "true_reward_score"):
+        values = batch.batch[name]
+        mask = response_mask.unsqueeze(-1) if values.dim() == 3 else response_mask
+        sequence_totals[name] = torch.where(mask, values, 0.0).flatten(start_dim=1).sum(-1)
+    sequence_score = sequence_totals["token_level_scores"]
+    sequence_reward = sequence_totals["token_level_rewards"]
+    sequence_true_reward = sequence_totals["true_reward_score"]
 
     advantages = batch.batch["advantages"]
     returns = batch.batch["returns"]
@@ -111,7 +117,6 @@ def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str,
     max_response_length = batch.batch["responses"].shape[-1]
 
     prompt_mask = batch.batch["attention_mask"][:, :-max_response_length].bool()
-    response_mask = batch.batch["response_mask"].bool()
 
     max_prompt_length = prompt_mask.size(-1)
 
@@ -139,66 +144,47 @@ def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str,
     true_reward_min = torch.min(non_aborted_sequence_true_reward).detach().item()
 
 
-    # Handle 2D and 3D advantages/returns with different strategies:
-    # - 2D: normal computation on all values (masked by response_mask)
-    # - 3D max/min: computed on entire 3D tensor (including zeros)
-    # - 3D mean: computed only on non-zero values
-    
-    # For 2D, use response_mask to filter
+    # Include every valid candidate, including zero-valued signals, and exclude padding.
     if advantages.dim() == 2:
-        valid_adv_all = torch.masked_select(advantages, response_mask)  # for max/min
-        valid_adv_nonzero = valid_adv_all[valid_adv_all != 0]  # for mean
+        valid_adv_all = torch.masked_select(advantages, response_mask)
         advantages_2d = advantages
     else:
-        # 3D case: (batch, seq, k)
-        # All values for max/min (including zeros)
-        valid_adv_all = advantages.view(-1)
-        # Only non-zero values for mean
-        valid_adv_nonzero = advantages[advantages != 0]
-        # Keep 2D version for position-based metrics
-        valid_k_mask = (advantages.abs() > 1e-9).float()
-        valid_k_count = valid_k_mask.sum(dim=-1).clamp(min=1.0)
-        advantages_2d = (advantages * valid_k_mask).sum(dim=-1) / valid_k_count
+        valid_adv_all = torch.masked_select(advantages, response_mask.unsqueeze(-1))
+        advantages_2d = advantages.mean(dim=-1)
         
     if returns.dim() == 2:
         valid_returns_all = torch.masked_select(returns, response_mask)
-        valid_returns_nonzero = valid_returns_all[valid_returns_all != 0]
         returns_2d = returns
     else:
-        # 3D case
-        valid_returns_all = returns.view(-1)
-        valid_returns_nonzero = returns[returns != 0]
-        valid_k_mask_ret = (returns.abs() > 1e-9).float()
-        valid_k_count_ret = valid_k_mask_ret.sum(dim=-1).clamp(min=1.0)
-        returns_2d = (returns * valid_k_mask_ret).sum(dim=-1) / valid_k_count_ret
+        valid_returns_all = torch.masked_select(returns, response_mask.unsqueeze(-1))
+        returns_2d = returns.mean(dim=-1)
 
     partial_adv_metrics: dict[str, Any] = {}
     
     # For 3D case: compute two mean values
     # 1. Mean after summing over K (matches loss calculation): sum then mean over (B, T)
-    # 2. Mean over all non-zero values (overall mean)
+    # 2. Mean over all valid candidates, including zeros
     if advantages.dim() == 3:
         # Method 1: sum over K, then mean over valid positions
         adv_sum_over_k = advantages.sum(dim=-1)  # (B, T, K) -> (B, T)
         valid_adv_sum = torch.masked_select(adv_sum_over_k, response_mask)
         partial_adv_metrics["critic/advantages/mean_sum_over_k"] = torch.mean(valid_adv_sum).detach().item() if valid_adv_sum.numel() > 0 else 0.0
         
-        # Method 2: mean over all non-zero values (flattened)
-        partial_adv_metrics["critic/advantages/mean_overall"] = torch.mean(valid_adv_nonzero).detach().item() if valid_adv_nonzero.numel() > 0 else 0.0
+        # Method 2: mean over all valid candidates (flattened)
+        partial_adv_metrics["critic/advantages/mean_overall"] = torch.mean(valid_adv_all).detach().item() if valid_adv_all.numel() > 0 else 0.0
     else:
         # 2D case: single mean value
-        partial_adv_metrics["critic/advantages/mean"] = torch.mean(valid_adv_nonzero).detach().item() if valid_adv_nonzero.numel() > 0 else 0.0
+        partial_adv_metrics["critic/advantages/mean"] = torch.mean(valid_adv_all).detach().item() if valid_adv_all.numel() > 0 else 0.0
     
     # Debug: Add more detailed advantage statistics to diagnose gradient issues
-    # Use valid_adv_all for max/min (includes zeros in 3D case), valid_adv_nonzero for mean/std
-    if valid_adv_nonzero.numel() > 0:
-        partial_adv_metrics["critic/advantages/std"] = torch.std(valid_adv_nonzero).detach().item()
-        partial_adv_metrics["critic/advantages/abs_mean"] = torch.mean(torch.abs(valid_adv_nonzero)).detach().item()
-        # Count extreme values (|adv| > 5) among non-zero values
-        extreme_count = (torch.abs(valid_adv_nonzero) > 5.0).sum().item()
+    # Population SD matches the existing research Reward statistics.
+    if valid_adv_all.numel() > 0:
+        partial_adv_metrics["critic/advantages/std"] = torch.std(valid_adv_all, unbiased=False).detach().item()
+        partial_adv_metrics["critic/advantages/abs_mean"] = torch.mean(torch.abs(valid_adv_all)).detach().item()
+        extreme_count = (torch.abs(valid_adv_all) > 5.0).sum().item()
         partial_adv_metrics["critic/advantages/extreme_count"] = extreme_count
     
-    # max/min computed on all values (including zeros for 3D)
+    # Max/min use the same valid candidate domain as the other statistics.
     if valid_adv_all.numel() > 0:
         adv_abs_max = torch.max(torch.abs(valid_adv_all)).detach().item()
         partial_adv_metrics["critic/advantages/abs_max"] = adv_abs_max
@@ -279,7 +265,7 @@ def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str,
         # returns: max/min on all values; two mean values for 3D case
         "critic/returns/max": torch.max(valid_returns_all).detach().item() if valid_returns_all.numel() > 0 else 0.0,
         "critic/returns/min": torch.min(valid_returns_all).detach().item() if valid_returns_all.numel() > 0 else 0.0,
-        "critic/returns/mean": torch.mean(valid_returns_nonzero).detach().item() if valid_returns_nonzero.numel() > 0 else 0.0,
+        "critic/returns/mean": torch.mean(valid_returns_all).detach().item() if valid_returns_all.numel() > 0 else 0.0,
         **(
             {
                 # values
