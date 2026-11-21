@@ -26,7 +26,7 @@ from uuid import uuid4
 import numpy as np
 import torch
 
-from .direct_opd_config import worker_role
+from .direct_opd_config import S2D_DIRECT_IDS, worker_role
 from .direct_opd_metrics import stable_prompt_key, training_research_metrics
 from .direct_opd_scoring import (
     FrozenRollout,
@@ -52,14 +52,18 @@ from .direct_opd_update import (
 )
 
 
-def frozen_from_batch(batch):
+def frozen_from_batch(batch, *, direct_ids=False):
     tokens = batch.batch
+    student_inputs = None
+    if direct_ids:
+        student_inputs = tuple(tokens[name].detach().cpu() for name in ("input_ids", "attention_mask", "position_ids"))
     return FrozenRollout(
         tuple([dict(message) for message in row] for row in batch.non_tensor_batch["raw_prompt"]),
         tokens["responses"].detach().cpu(),
         tokens["response_mask"].detach().cpu().bool(),
         tokens["student_top_k_ids"].detach().cpu(),
         tokens["student_top_k_log_probs"].detach().float().cpu(),
+        student_inputs,
     )
 
 
@@ -125,7 +129,7 @@ def _write_rpc_failure(stream, exc):
 def response_records(rollout, prompt_ids):
     for b, messages in enumerate(rollout.messages):
         mask = rollout.response_mask[b]
-        yield {
+        record = {
             "kind": "student_response",
             "batch_row": b,
             "prompt": prompt_ids[b],
@@ -136,6 +140,14 @@ def response_records(rollout, prompt_ids):
                 [_finite(value) for value in row] for row in rollout.student_log_probs[b, mask].tolist()
             ],
         }
+        if rollout.student_inputs is not None:
+            ids, attention, positions = rollout.student_inputs
+            record["student_forward_inputs"] = {
+                "input_ids": ids[b].tolist(),
+                "attention_mask": attention[b].tolist(),
+                "position_ids": positions[b].tolist(),
+            }
+        yield record
 
 
 def write_failed_batch(root, step, rollout, report, exc, *, required_pairs):
@@ -189,7 +201,7 @@ class DenseTraining:
         scorer, rollout, report = None, None, {}
         try:
             scorer = configured_scorer(self.config, teacher_groups, self.stop_workers)
-            rollout = frozen_from_batch(batch)
+            rollout = frozen_from_batch(batch, direct_ids=self.config.get("contract") == S2D_DIRECT_IDS)
             self.pending_tokens = int(rollout.response_mask.sum().item())
             started = monotonic()
             score_rollout(rollout, resources, scorer, self.config, report=report)

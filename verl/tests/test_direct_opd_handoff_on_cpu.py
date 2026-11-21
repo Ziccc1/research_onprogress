@@ -19,6 +19,7 @@ import json
 import math
 import random
 import sys
+from dataclasses import replace
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
@@ -48,11 +49,116 @@ def test_default_config_uses_the_registered_snapshot_layout_without_manifests(ar
         dataset=example["dataset"], prompts=128, responses=4,
     )
     assert tuple(config["pairs"]) == pairs
+    assert config["contract"] == configuration.S2D_DIRECT_IDS
+    assert example["contract"] == configuration.CONTRACT
     assert all(key not in config for key in ("admission", "tokenizer_audit"))
     for pair in pairs:
         for side in ("pre", "post"):
             assert config["pairs"][pair][side]["revision"] == example["pairs"][pair][side]["revision"]
             assert Path(config["pairs"][pair][side]["model"]) == Path(example["pairs"][pair][side]["model"])
+
+
+def student_think_batch():
+    candidates = torch.tensor([151667, 151668, *range(100, 114)]).expand(2, 2, 16).clone()
+    return SimpleNamespace(
+        batch={
+            "input_ids": torch.tensor([[0, 31, 32, 151667, 42], [33, 34, 35, 51, 0]]),
+            "attention_mask": torch.tensor([[0, 1, 1, 1, 1], [1, 1, 1, 1, 0]]),
+            "position_ids": torch.tensor([[0, 4, 5, 6, 7], [3, 4, 5, 6, 7]]),
+            "responses": torch.tensor([[151667, 42], [51, 0]]),
+            "response_mask": torch.tensor([[True, True], [True, False]]),
+            "student_top_k_ids": candidates,
+            "student_top_k_log_probs": torch.linspace(-0.5, -2, 16).expand(2, 2, 16),
+        },
+        non_tensor_batch={"raw_prompt": [[{"role": "user", "content": "One"}], [{"role": "user", "content": "Two"}]]},
+    )
+
+
+class DirectIDTeacher:
+    config = SimpleNamespace(vocab_size=151936)
+
+    def __init__(self, strength):
+        self.strength = strength
+        self.calls = []
+
+    def __call__(self, *, input_ids, attention_mask, position_ids, use_cache):
+        assert use_cache is False
+        self.calls.append((input_ids.tolist(), attention_mask.tolist(), position_ids.tolist()))
+        context = ((input_ids % 17) * attention_mask).cumsum(dim=-1) + position_ids
+        vocab = torch.arange(self.config.vocab_size, dtype=torch.float32) % 19
+        return SimpleNamespace(logits=context.unsqueeze(-1) * vocab * self.strength)
+
+
+@pytest.mark.parametrize("arm", ["E1", "E2", "E3"])
+def test_default_arms_score_think_with_original_inputs_and_preserve_dense_reward(arm):
+    batch = student_think_batch()
+    rollout = training.frozen_from_batch(batch, direct_ids=True)
+    config = configuration.default_training_config(
+        "models", arm=arm, student_path="student", dataset="train", prompts=2, responses=1,
+    )
+    routes = {int(pair): None for pair in config["pairs"]}
+    expected_shifts = {}
+
+    def scorer(pair, plans):
+        assert [(p.batch, p.state) for p in plans] == [(0, 0), (0, 1), (1, 0)]
+        assert all(p.teacher_ids == p.student_ids for p in plans)
+        sides = []
+        for strength in (0.001 * pair, 0.003 * pair):
+            teacher = DirectIDTeacher(strength)
+            scores = scoring.score_teacher_states(teacher, plans, device="cpu", max_input_tokens=8, micro_batch_size=3)
+            assert teacher.calls == [(
+                [[31, 32, 0], [31, 32, 151667], [33, 34, 35]],
+                [[1, 1, 0], [1, 1, 1], [1, 1, 1]],
+                [[4, 5, 0], [4, 5, 6], [3, 4, 5]],
+            )]
+            full_logits = teacher(
+                **{name: batch.batch[name] for name in ("input_ids", "attention_mask", "position_ids")},
+                use_cache=False,
+            ).logits
+            expected = full_logits[[0, 0, 1], [2, 3, 2]].log_softmax(-1).gather(
+                -1, rollout.topk_ids[rollout.response_mask],
+            )
+            torch.testing.assert_close(torch.tensor([row.scores for row in scores]), expected)
+            assert all(row.failures == (None,) * 16 for row in scores)
+            sides.append((expected, [tuple(zip(row.scores, row.failures, strict=True)) for row in scores]))
+        expected_shifts[pair] = sides[1][0] - sides[0][0]
+        return sides[0][1], sides[1][1]
+
+    report = scoring.score_rollout(rollout, routes, scorer, config)
+    first = scoring.CandidateKey(0, 0, 0, 151667)
+    assert next(iter(report)) == first
+    assert all(side["teacher_id"] == 151667 for side in report[first].values())
+    rewards = scoring.prepare_dense_reward(report, rollout, tuple(routes))
+    expected_shift = torch.stack(list(expected_shifts.values())).mean(dim=0)
+    assert rewards["rm_scores"].shape == (2, 2, 16)
+    torch.testing.assert_close(rewards["delta_log_ratio"][rollout.response_mask], expected_shift)
+    torch.testing.assert_close(
+        rewards["rm_scores"][rollout.response_mask], rollout.student_q[rollout.response_mask] * expected_shift,
+    )
+    assert rewards["rm_scores"][1, 1].eq(0).all()
+
+
+def test_direct_ids_reject_response_coordinate_mismatch_and_out_of_range_teacher_ids():
+    batch = student_think_batch()
+    rollout = training.frozen_from_batch(batch, direct_ids=True)
+    batch.batch["responses"] = batch.batch["responses"].flip(0)
+    wrong = training.frozen_from_batch(batch, direct_ids=True)
+    with pytest.raises(ValueError, match="response coordinates do not align"):
+        scoring.plan_rollout(wrong, {1: None}, 8, direct_ids=True)
+
+    teacher = DirectIDTeacher(0.001)
+    first = next(scoring.plan_rollout(rollout, {1: None}, 8, direct_ids=True)[1])
+    out_of_range = teacher.config.vocab_size
+    bad_prefix = replace(first, prefix=(out_of_range, *first.prefix[1:]))
+    bad_candidate = replace(first, batch=1, teacher_ids=(out_of_range, *first.teacher_ids[1:]))
+    prefix, candidate = scoring.score_teacher_states(
+        teacher, (bad_prefix, bad_candidate), device="cpu", max_input_tokens=8, micro_batch_size=2,
+    )
+    assert prefix.failures == ("TEACHER_PREFIX_ID_OUT_OF_RANGE",) * 16
+    assert prefix.scores == (None,) * 16
+    assert candidate.failures[0] == "TEACHER_ID_OUT_OF_RANGE"
+    assert candidate.scores[0] is None and candidate.scores[1] is not None
+    assert teacher.calls[0][0] == [[31, 32]]
 
 
 def test_default_run_identity_changes_with_training_data(tmp_path, monkeypatch):

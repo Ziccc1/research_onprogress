@@ -268,7 +268,7 @@ def test_invalid_candidate_aborts_before_optimizer_and_preserves_original_failed
     stop = []
     runtime.stop_workers = lambda: stop.append(True)
     rollout = make_rollout(missing_candidate=True)
-    monkeypatch.setattr(training, "frozen_from_batch", lambda batch: rollout)
+    monkeypatch.setattr(training, "frozen_from_batch", lambda batch, **kwargs: rollout)
     monkeypatch.setattr(training, "configured_scorer", lambda *args: mock_route)
     with pytest.raises(update.UpdateRejected, match="PAD_CANDIDATE"):
         runtime.score(None, adapters(), {}, 1)

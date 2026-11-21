@@ -21,6 +21,7 @@ from pathlib import Path
 from .direct_opd_mapping import CONTRACT
 
 TRAINING_PAIRS = {"E1": ("1",), "E2": ("2",), "E3": ("1", "2")}
+S2D_DIRECT_IDS = "s2d-direct-ids-v1"
 
 
 def worker_role(pair, side):
@@ -36,43 +37,24 @@ def default_training_config(model_root, *, arm, student_path, dataset, prompts, 
     def snapshot(path):
         return {"model": str(path), "tokenizer": str(path), "revision": path.name}
 
-    def controls(*bindings):
-        return [
-            {"event": event, "token_id": token_id, "piece": piece, "evidence": "Default tokenizer binding"}
-            for event, token_id, piece in bindings
-        ]
-
     pairs = {}
     if "1" in TRAINING_PAIRS[arm]:
         pairs["1"] = {
             "pre": snapshot(root / "DeepSeek-R1-Distill-Qwen-1.5B" / "ad9f0ae0864d7fbcd1cd905e3c6c5b069cc8b562"),
             "post": snapshot(root / "JustRL-DeepSeek-1.5B" / "0637e4096c789c67f9eecbe8355e0bdeddede1c2"),
-            "controls": controls(
-                ("EOS", 151643, "<｜end▁of▁sentence｜>"),
-                ("BOS", 151646, "<｜begin▁of▁sentence｜>"),
-                ("THINK_START", 151648, "<think>"),
-                ("THINK_END", 151649, "</think>"),
-            ),
         }
     if "2" in TRAINING_PAIRS[arm]:
         pairs["2"] = {
             "pre": snapshot(root / "OpenMath-Nemotron-1.5B" / "59280da0e5508b98f4ae90e8886442f28ed561cb"),
             "post": snapshot(root / "QuestA-Nemotron-1.5B" / "5c0f7ec8aec547b31af6e125ea57e30622612a15"),
-            "controls": controls(("EOS", 151645, "<|im_end|>")),
         }
-    student = snapshot(Path(student_path))
-    student["controls"] = controls(
-        ("EOS", 151645, "<|im_end|>"),
-        ("THINK_START", 151667, "<think>"),
-        ("THINK_END", 151668, "</think>"),
-    )
     return {
-        "student": student,
+        "student": snapshot(Path(student_path)),
         "pairs": pairs,
         "dataset": str(dataset),
         "prompts": prompts,
         "responses": responses,
-        "contract": CONTRACT,
+        "contract": S2D_DIRECT_IDS,
         "max_input_tokens": 8192,
         "rpc_timeout": 120,
         "rpc_batch_size": 16,

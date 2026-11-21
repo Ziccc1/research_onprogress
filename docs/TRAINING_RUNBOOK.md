@@ -10,6 +10,10 @@ bash scripts/Multi-Direct-OPD.sh
 
 默认 E3，也可以传入 E1 或 E2。每步 128 题，每题 4 条回答，默认 8 卡、seed 42、300 步。训练和验证输出上限分别为 2,048 和 32,768 token。此入口直接核对本地模型、tokenizer 和训练数据，使用步数上限和独立的 checkpoint 目录，无需填写实验配置、审计清单和准入 JSON。
 
+默认入口沿用 S2D 的直接 ID 评分。日志会打印 `Dense Teacher scoring contract: s2d-direct-ids-v1`。每个状态的 Teacher 前缀来自 Student 的有效输入和已采样历史，保留 Student Position IDs。Teacher 在前缀末位置用原 Student Top-16 ID 读取 log-prob。Qwen3 的 `151667` 按同编号输出列处理，采样到该 ID 后，后续状态仍把原编号作为历史输入。词表越界、评分缺失或非有限分数会拒绝更新。这个设置只验证数值索引和评分，跨模型 ID 的 Token 语义仍可能不同。
+
+评分契约参与 checkpoint 恢复校验。从旧版默认入口切换时，给每个臂设置新的 `EXPERIMENT_NAME`，使用新的 checkpoint 目录。E1–E3 对照应使用同一评分契约。
+
 ## 登记实验
 
 适用 student-vocabulary-v1 和训练准入 schema 5。八卡训练和正式评测仍待验证。以下命令从 S2D-OPD 根目录执行，使用同一个锁定的 Bash/Python 环境。

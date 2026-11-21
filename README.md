@@ -15,7 +15,7 @@ Student 为 Qwen3-1.7B。
 | E2 | Pair 2 · OpenMath-Nemotron-1.5B → QuestA-Nemotron-1.5B |
 | E3 | Pair 1 和 Pair 2，固定 0.5 / 0.5 |
 
-当前 Student-Vocabulary Baseline 要求普通 Student 候选 ID 在启用的 Teacher 词表中具有同一 ID 语义。显式登记的控制事件单独处理。必需评分缺失、不兼容或非有限时拒绝更新。正式入口禁用 S2D Selective Supervision。
+默认启动使用 `s2d-direct-ids-v1`。Teacher 使用 Student 实际前缀的 Token IDs 和 Position IDs，在原始 Top-16 IDs 对应的输出列取 log-prob。`<think>` 等控制标记也按数值 ID 评分，同一 ID 在不同模型中的 Token 含义可能不同。登记训练入口 `direct_opd_train.sh` 使用 `student-vocabulary-v1`，依据独立的 Tokenizer 审计和控制事件登记评分。两个入口都要求每个有效候选评分齐全且有限，并关闭 S2D Selective Supervision。
 
 ### 一步训练如何得到 Reward
 
@@ -34,14 +34,14 @@ flowchart TD
     I --> K["Dense Actor 更新 + 初始 Student KL"]
 ```
 
-令 $v_{t,j}$ 为状态 $t$ 的第 $j$ 个 Student 候选，$q_{t,j}$ 为原始 Top-16 log-prob 在候选轴上归一化后的权重。对 Pair $i$，Pre/Post 在同一 Pair-native 前缀上评分，计算：
+令 $v_{t,j}$ 为状态 $t$ 的第 $j$ 个 Student 候选，$q_{t,j}$ 为原始 Top-16 log-prob 在候选轴上归一化后的权重。对 Pair $i$，Pre/Post 在相同前缀上评分，计算：
 
 $$
 \Delta_i(t,j)=\log\pi_{i,\mathrm{post}}(v_{t,j}\mid s_{i,t})-
 \log\pi_{i,\mathrm{pre}}(v_{t,j}\mid s_{i,t}).
 $$
 
-E3 使用 $e=0.5\Delta_1+0.5\Delta_2$；E1、E2 分别使用各自的单组 Shift。候选级训练 Reward 是 $\operatorname{stopgrad}(q\odot e)$。候选 ID、$q$、Shift 和 Reward 对齐在 `[B,T,16]`，有效响应 mask 为 `[B,T]`。不同 Pair 共享原始消息与历史，同组 Pre/Post 共享完全相同的 Teacher 前缀；跨组模板与内部 Token 序列可能不同。
+E3 使用 $e=0.5\Delta_1+0.5\Delta_2$；E1、E2 分别使用各自的单组 Shift。候选级训练 Reward 是 $\operatorname{stopgrad}(q\odot e)$。候选 ID、$q$、Shift 和 Reward 对齐在 `[B,T,16]`，有效响应 mask 为 `[B,T]`。默认启动中，各 Pair 共用 Student 的原始前缀和候选 ID。登记训练中，各 Pair 从相同原始消息与历史构造各自的前缀，同组 Pre/Post 共用该前缀。
 
 ## 运行流程
 

@@ -22,7 +22,8 @@ from warnings import warn
 
 import torch
 
-from .direct_opd_mapping import TOP_K, MappingFailure
+from .direct_opd_config import S2D_DIRECT_IDS
+from .direct_opd_mapping import TOP_K, MappingFailure, _digest
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,6 +41,7 @@ class FrozenRollout:
     response_mask: torch.Tensor
     topk_ids: torch.Tensor
     student_log_probs: torch.Tensor
+    student_inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
 
     @property
     def student_q(self):
@@ -56,6 +58,7 @@ class StatePlan:
     student_ids: tuple[int, ...]
     teacher_ids: tuple[int | None, ...]
     failures: tuple[str | None, ...]
+    position_ids: tuple[int, ...] | None = None
 
 
 def plan_state(adapter, pair, batch, state, student_ids, context, failure, max_input_tokens):
@@ -84,7 +87,7 @@ def plan_state(adapter, pair, batch, state, student_ids, context, failure, max_i
     )
 
 
-def plan_rollout(rollout, adapters, max_input_tokens):
+def plan_rollout(rollout, adapters, max_input_tokens, *, direct_ids=False):
     ids, mask, responses, logps = (
         rollout.topk_ids,
         rollout.response_mask,
@@ -106,6 +109,66 @@ def plan_rollout(rollout, adapters, max_input_tokens):
         raise ValueError("Require original Top-16 and a contiguous Student response mask")
     lengths = mask.sum(-1).tolist()
 
+    def candidate_state(batch, state, failure):
+        candidates = tuple(ids[batch, state].tolist())
+        if not torch.isfinite(logps[batch, state]).all():
+            failure = "NONFINITE_STUDENT_LOG_PROB"
+        if len(set(candidates)) != TOP_K:
+            failure = "DUPLICATE_STUDENT_CANDIDATE"
+        return candidates, failure
+
+    if direct_ids:
+        if rollout.student_inputs is None:
+            raise ValueError("S2D direct IDs require the Student forward inputs")
+        input_ids, attention, positions = rollout.student_inputs
+        if (
+            input_ids.ndim != 2
+            or input_ids.shape[0] != len(ids)
+            or input_ids.shape != attention.shape
+            or input_ids.shape != positions.shape
+            or input_ids.dtype != torch.long
+            or positions.dtype != torch.long
+            or not ((attention == 0) | (attention == 1)).all()
+        ):
+            raise ValueError("Invalid Student forward tensors for S2D direct IDs")
+        prompt_width = input_ids.shape[1] - responses.shape[1]
+        if (
+            prompt_width < 1
+            or not torch.equal(attention[:, prompt_width:].bool(), mask)
+            or not torch.equal(input_ids[:, prompt_width:][mask], responses[mask])
+        ):
+            raise ValueError("Student forward inputs and response coordinates do not align")
+        attention = attention.bool()
+
+        def direct_states(pair):
+            for batch, length in enumerate(lengths):
+                row_ids = tuple(input_ids[batch, attention[batch]].tolist())
+                row_positions = tuple(positions[batch, attention[batch]].tolist())
+                prompt_length = len(row_ids) - length
+                for state in range(length):
+                    # Causal logits predict the candidate from the prompt and previously sampled tokens.
+                    end = prompt_length + state
+                    prefix, prefix_positions = row_ids[:end], row_positions[:end]
+                    failure = None
+                    if not end:
+                        failure = "EMPTY_STUDENT_PREFIX"
+                    elif end > max_input_tokens:
+                        failure = "TEACHER_INPUT_LIMIT"
+                    candidates, failure = candidate_state(batch, state, failure)
+                    yield StatePlan(
+                        pair=pair,
+                        batch=batch,
+                        state=state,
+                        prefix=prefix,
+                        prefix_hash=_digest((prefix, prefix_positions)),
+                        student_ids=candidates,
+                        teacher_ids=(None,) * TOP_K if failure else candidates,
+                        failures=(failure,) * TOP_K,
+                        position_ids=prefix_positions,
+                    )
+
+        return {pair: direct_states(pair) for pair in adapters}
+
     def states(pair, adapter):
         for batch, length in enumerate(lengths):
             if not length:
@@ -121,12 +184,7 @@ def plan_rollout(rollout, adapters, max_input_tokens):
                         context = adapter.append_history(context, responses[batch, state - 1].item())
                     except MappingFailure as exc:
                         failure = "HISTORY_" + exc.code
-                candidates = ids[batch, state].tolist()
-                state_failure = failure
-                if not torch.isfinite(logps[batch, state]).all():
-                    state_failure = "NONFINITE_STUDENT_LOG_PROB"
-                if len(set(candidates)) != TOP_K:
-                    state_failure = "DUPLICATE_STUDENT_CANDIDATE"
+                candidates, state_failure = candidate_state(batch, state, failure)
                 yield plan_state(adapter, pair, batch, state, candidates, context, state_failure, max_input_tokens)
 
     return {pair: states(pair, adapter) for pair, adapter in adapters.items()}
@@ -164,6 +222,13 @@ def score_teacher_states(model, plans, *, device, max_input_tokens, micro_batch_
         columns = torch.arange(width, device=device).expand_as(inputs)
         last = torch.tensor(lengths, device=device) - 1
         attention = columns <= last[:, None]
+        positions = torch.tensor(
+            [
+                (plan.position_ids or tuple(range(length))) + (0,) * (width - length)
+                for plan, length in zip(chunk, lengths, strict=True)
+            ],
+            device=device,
+        )
         # Teacher FSDP modules are loaded under reward_model.model.dtype=fp32 /
         # teacher_ref_reward_model.model.dtype=fp32 by default. FlashAttention
         # only supports fp16/bf16, so we run the forward under autocast bf16
@@ -174,7 +239,7 @@ def score_teacher_states(model, plans, *, device, max_input_tokens, micro_batch_
             raw = model(
                 input_ids=inputs,
                 attention_mask=attention.long(),
-                position_ids=columns.masked_fill(~attention, 0),
+                position_ids=positions,
                 use_cache=False,
             ).logits
         if raw.ndim != 3 or raw.shape[:2] != inputs.shape:
@@ -206,6 +271,7 @@ def score_teacher_states(model, plans, *, device, max_input_tokens, micro_batch_
     scored = {}
     seen = set()
     supported = []
+    vocab_size = getattr(getattr(model, "config", None), "vocab_size", None)
     for plan in plans:
         key = (plan.batch, plan.state)
         if key in seen:
@@ -217,10 +283,17 @@ def score_teacher_states(model, plans, *, device, max_input_tokens, micro_batch_
             raise ValueError("Teacher Prefix contains an invalid Token ID")
         if any(index is not None and (type(index) is not int or index < 0) for index in plan.teacher_ids):
             raise ValueError("Teacher gather targets must be nonnegative Token IDs")
-        if any(index is not None for index in plan.teacher_ids):
-            supported.append(plan)
-        else:
+        if plan.position_ids is not None and (
+            len(plan.position_ids) != len(plan.prefix)
+            or any(type(position) is not int or position < 0 for position in plan.position_ids)
+        ):
+            raise ValueError("Invalid Student position IDs in Teacher prefix")
+        if not any(index is not None for index in plan.teacher_ids):
             scored[key] = result(plan, (None,) * TOP_K, plan.failures)
+        elif plan.position_ids is not None and vocab_size is not None and max(plan.prefix) >= vocab_size:
+            scored[key] = result(plan, (None,) * TOP_K, ("TEACHER_PREFIX_ID_OUT_OF_RANGE",) * TOP_K)
+        else:
+            supported.append(plan)
     for start in range(0, len(supported), micro_batch_size):
         for row in forward(supported[start : start + micro_batch_size]):
             scored[row.batch, row.state] = row
@@ -357,7 +430,9 @@ def configured_scorer(config, workers, stop_group):
 
 def score_rollout(rollout, adapters, scorer, config, *, report=None):
     """Keep unsupported candidates and report failures on the original global coordinates."""
-    plans = plan_rollout(rollout, adapters, config["max_input_tokens"])
+    plans = plan_rollout(
+        rollout, adapters, config["max_input_tokens"], direct_ids=config.get("contract") == S2D_DIRECT_IDS,
+    )
     by_coordinate = {} if report is None else report
     for pair, states in plans.items():
         width = config["rpc_batch_size"]

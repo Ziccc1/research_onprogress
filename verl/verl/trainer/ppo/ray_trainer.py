@@ -877,6 +877,7 @@ class RayPPOTrainer:
             self.direct_opd_training = DenseTraining(
                 self, registered, (static_config, registered, admission), admission=admission
             )
+            print(f"Dense Teacher scoring contract: {registered['contract']}")
             self.direct_opd_student_identity = admission["student_identity"]
             self.direct_opd_model_identities = admission["model_identities"]
             self.direct_opd_training_domain = admission["training_domain_sha256"]
@@ -1464,13 +1465,14 @@ class RayPPOTrainer:
             self.resource_pool_to_cls[resource_pool][str(Role.RewardModel)] = rm_cls
             if self.direct_opd_arm_config:
                 from verl.workers.reward_model.direct_opd_audit import verify_tokenizer_audit
-                from verl.workers.reward_model.direct_opd_config import worker_role
-                from verl.workers.reward_model.direct_opd_mapping import load_adapters
+                from verl.workers.reward_model.direct_opd_config import S2D_DIRECT_IDS, worker_role
 
-                prepare_adapters = load_adapters if self.config.get("direct_opd_default_model_root") else verify_tokenizer_audit
-                self.direct_opd_teacher_adapters = prepare_adapters(
-                    self.direct_opd_arm_config, live_student=self.tokenizer,
-                )
+                if self.direct_opd_arm_config["contract"] == S2D_DIRECT_IDS:
+                    self.direct_opd_teacher_adapters = {int(pair): None for pair in self.direct_opd_arm_config["pairs"]}
+                else:
+                    self.direct_opd_teacher_adapters = verify_tokenizer_audit(
+                        self.direct_opd_arm_config, live_student=self.tokenizer,
+                    )
                 del self.resource_pool_to_cls[resource_pool][str(Role.RewardModel)]
                 for pair, section in self.direct_opd_arm_config["pairs"].items():
                     for side in ("pre", "post"):
