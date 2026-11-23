@@ -186,7 +186,35 @@ class UpdateManifest:
         return _hash_json(asdict(self))
 
 
-def validate_shards(manifest: UpdateManifest, shards: tuple[ScoreShard, ...]) -> None:
+@dataclass(frozen=True)
+class SequenceUpdateManifest:
+    update_id: str
+    ranks: tuple[str, ...]
+    scored_input: str
+    pairs: tuple[int, ...]
+    # These receipts can only be built after validating tensor coverage for all routes.
+    teacher_receipts: tuple[tuple[str, str], ...]
+
+    def __post_init__(self):
+        workers = [worker for worker, _ in self.teacher_receipts]
+        expected = [f"direct_opd_pair_{pair}_{side}" for pair in self.pairs for side in ("pre", "post")]
+        if (
+            not self.update_id or not self.ranks or not all(self.ranks) or len(set(self.ranks)) != len(self.ranks)
+            or not self.scored_input or self.pairs not in ((1,), (2,), (1, 2))
+            or workers != expected or not all(digest for _, digest in self.teacher_receipts)
+        ):
+            raise ValueError("Invalid sequence update manifest")
+
+    @cached_property
+    def digest(self):
+        return _hash_json(asdict(self))
+
+
+def validate_shards(manifest, shards) -> None:
+    if isinstance(manifest, SequenceUpdateManifest):
+        if shards != manifest.teacher_receipts:
+            raise UpdateRejected("Missing, duplicated or reordered sequence scoring receipts")
+        return
     expected = dict(manifest.ownership)
     seen = set()
     digest = manifest.digest
@@ -234,7 +262,7 @@ def require_collective_finite_gradient(grad_norm: Tensor, *, group) -> None:
 class UpdateCoordinator:
     """单次更新状态机。集群传输负责 deadline、中止和进程组隔离。"""
 
-    def __init__(self, manifest: UpdateManifest, timeout: float):
+    def __init__(self, manifest: UpdateManifest | SequenceUpdateManifest, timeout: float):
         if not isfinite(timeout) or timeout <= 0:
             raise ValueError("Timeout must be finite and positive")
         self.manifest = manifest

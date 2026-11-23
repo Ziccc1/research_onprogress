@@ -12,6 +12,8 @@ bash scripts/Multi-Direct-OPD.sh
 
 默认入口沿用 S2D 的直接 ID 评分。日志会打印 `Dense Teacher scoring contract: s2d-direct-ids-v1`。每个状态的 Teacher 前缀来自 Student 的有效输入和已采样历史，保留 Student Position IDs。Teacher 在前缀末位置用原 Student Top-16 ID 读取 log-prob。Qwen3 的 `151667` 按同编号输出列处理，采样到该 ID 后，后续状态仍把原编号作为历史输入。词表越界、评分缺失或非有限分数会拒绝更新。这个设置只验证数值索引和评分，跨模型 ID 的 Token 语义仍可能不同。
 
+默认入口按完整轨迹分配 Teacher rank。每条轨迹对每个 Teacher checkpoint 做一次因果前向，按有效响应位置分块在 FP32 中计算完整词表的 `logsumexp`，返回原始 Top-16 对应的分数。前向按统一宽度限制每个 micro-batch 的填充 Token 数，各 rank 执行相同数量的 FSDP 前向。Driver 按原批次顺序校验并合并张量。成功批次保留评分回执，评分失败会随 JSONL 保存已返回的分数与失败码张量（同名 `.pt`）。服务器首步耗时和峰值显存需实测。
+
 评分契约参与 checkpoint 恢复校验。从旧版默认入口切换时，给每个臂设置新的 `EXPERIMENT_NAME`，使用新的 checkpoint 目录。E1–E3 对照应使用同一评分契约。
 
 ## 登记实验

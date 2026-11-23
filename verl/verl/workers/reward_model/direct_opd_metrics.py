@@ -160,7 +160,7 @@ def reward_sample_metrics(reward, response_mask):
     return result
 
 
-def training_research_metrics(report, rollout, tensors, *, tau, epsilon, max_states):
+def training_research_metrics(report, rollout, tensors, *, tau, epsilon, max_states, pair_shifts=None):
     """Summarize a complete score report without changing its tensors or order."""
     mask = rollout.response_mask
     weights = rollout.student_q[mask]
@@ -171,13 +171,13 @@ def training_research_metrics(report, rollout, tensors, *, tau, epsilon, max_sta
             if value is not None:
                 result[f"research/{unit}_reward/{key}"] = value
 
-    pair_ids = tuple(next(iter(report.values())))
-    shifts = {
-        f"pair{pair}": torch.tensor(
-            [row[pair]["shift"] for row in report.values()], dtype=weights.dtype
-        ).view_as(weights)
-        for pair in pair_ids
-    }
+    if pair_shifts is None:
+        pair_shifts = {
+            pair: torch.tensor([row[pair]["shift"] for row in report.values()], dtype=weights.dtype).view_as(weights)
+            for pair in next(iter(report.values()))
+        }
+    shifts = {f"pair{pair}": shift for pair, shift in pair_shifts.items()}
+    pair_ids = tuple(pair_shifts)
     if len(shifts) == 2:
         shifts["ensemble"] = tensors["delta_log_ratio"][mask]
     for source, shift in shifts.items():

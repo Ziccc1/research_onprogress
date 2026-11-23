@@ -17,6 +17,7 @@ import hashlib
 import importlib
 import json
 import math
+import pickle
 import random
 import sys
 from dataclasses import replace
@@ -35,6 +36,7 @@ configuration = importlib.import_module(f"{package.__name__}.direct_opd_config")
 preflight = importlib.import_module(f"{package.__name__}.direct_opd_preflight")
 training = importlib.import_module(f"{package.__name__}.direct_opd_training")
 scoring = importlib.import_module(f"{package.__name__}.direct_opd_scoring")
+sequence = importlib.import_module(f"{package.__name__}.direct_opd_sequence")
 update = importlib.import_module(f"{package.__name__}.direct_opd_update")
 admission = importlib.import_module(f"{package.__name__}.direct_opd_admission")
 metric_report = importlib.import_module(f"{package.__name__}.direct_opd_metric_report")
@@ -159,6 +161,244 @@ def test_direct_ids_reject_response_coordinate_mismatch_and_out_of_range_teacher
     assert candidate.failures[0] == "TEACHER_ID_OUT_OF_RANGE"
     assert candidate.scores[0] is None and candidate.scores[1] is not None
     assert teacher.calls[0][0] == [[31, 32]]
+
+
+def test_sequence_rpc_sends_compact_shards_without_changing_request():
+    rows, prompt_width, response_width, ranks = 8, 8, 16, 2
+    mask = torch.ones((rows, response_width), dtype=torch.bool)
+    mask[:4, 8:] = False
+    width = prompt_width + response_width
+    ids = torch.arange(rows * width).view(rows, width)
+    attention = torch.cat((torch.ones((rows, prompt_width), dtype=torch.bool), mask), dim=-1)
+    positions = torch.arange(width).expand_as(ids)
+    candidates = torch.arange(rows * response_width * 16).view(rows, response_width, 16)
+    rollout = scoring.FrozenRollout(
+        ((),) * rows, ids[:, prompt_width:], mask, candidates, torch.zeros_like(candidates, dtype=torch.float32),
+        (ids, attention, positions),
+    )
+    inputs = sequence.sequence_inputs(rollout, max_input_tokens=32)
+    config = dict(teacher_rpc_sequences_per_rank=2, teacher_forward_token_budget=32,
+                  teacher_logit_chunk_size=1, rpc_timeout=30)
+    replies = []
+    seen = []
+    measurements = {}
+
+    def sizes(payload):
+        tensors = (payload,) if isinstance(payload, torch.Tensor) else payload.values()
+        return (
+            sum(t.numel() * t.element_size() for t in tensors),
+            sum(t.untyped_storage().nbytes() for t in tensors),
+            len(pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL)),
+        )
+
+    def rpc(shards, settings):
+        start = len(seen)
+        end = start + ranks * config["teacher_rpc_sequences_per_rank"]
+        batch_width = int(inputs["attention_mask"][start:end].sum(-1).max())
+        # Recreate the previous request, including its per-dispatch contiguous conversion before chunking.
+        legacy = {name: value[start:end] for name, value in inputs.items()}
+        for name in ("input_ids", "attention_mask", "position_ids"):
+            legacy[name] = legacy[name][:, :batch_width].contiguous()
+        before = [{name: value.chunk(ranks)[rank] for name, value in legacy.items()} for rank in range(ranks)]
+        assert before[1]["candidate_ids"].is_contiguous() and before[1]["candidate_ids"].storage_offset() > 0
+        assert before[1]["candidate_ids"].untyped_storage().nbytes() > 4096
+        replies.clear()
+        for rank, (shard, old, (revision, _, _)) in enumerate(zip(shards, before, settings, strict=True)):
+            assert tuple(shard) == tuple(old) == sequence.INPUT_FIELDS
+            seen.extend(shard["row_ids"].tolist())
+            for name, value in shard.items():
+                torch.testing.assert_close(value, old[name], rtol=0, atol=0, check_dtype=True)
+                assert value.is_contiguous() and value.storage_offset() == 0
+                assert value.untyped_storage().nbytes() == value.numel() * value.element_size()
+            digest = update.dense_payload_digest(old, sequence.INPUT_FIELDS)
+            assert update.dense_payload_digest(shard, sequence.INPUT_FIELDS) == digest
+            if start == 0 and rank == 1:
+                measurements["full shard"] = sizes(old), sizes(shard)
+                measurements["candidate IDs"] = sizes(old["candidate_ids"]), sizes(shard["candidate_ids"])
+            shape = shard["candidate_ids"].shape
+            replies.append(sequence.SequenceReply(
+                rank, revision, digest, torch.zeros(shape), torch.zeros(shape, dtype=torch.uint8),
+            ))
+        return list(range(ranks))
+
+    group = SimpleNamespace(world_size=ranks, score_direct_opd_sequences=rpc)
+    transport = SimpleNamespace(wait=lambda refs, **kwargs: (refs[-1:], refs[:-1]),
+                                get=lambda ref, **kwargs: replies[ref])
+    sequence.score_teacher_route(inputs, rollout, group, pair=1, side="pre", revision="fixture",
+                                 config=config, report={}, transport=transport)
+    assert seen == list(range(rows))
+    for name, (old, new) in measurements.items():
+        assert old[0] == new[0] == new[1] < old[1]
+        assert new[2] < old[2]
+        print(f"{name} (logical/storage/pickle bytes): {old} -> {new}")
+    assert measurements["candidate IDs"][0][0] == 4096
+    compact = torch.zeros((3, 4))
+    assert sequence._compact_rpc_tensor(compact) is compact
+    strided = compact.t()
+    dense = sequence._compact_rpc_tensor(strided)
+    assert dense.is_contiguous() and dense.untyped_storage().nbytes() == strided.untyped_storage().nbytes()
+    torch.testing.assert_close(dense, strided)
+
+
+@pytest.mark.parametrize("arm", ["E1", "E2", "E3"])
+def test_sequence_training_matches_prefix_oracle_and_shards_by_response(arm, tmp_path, monkeypatch):
+    batch = student_think_batch()
+    batch.batch["responses"][0, 1] = batch.batch["input_ids"][0, -1] = 151645  # EOS is scored, never embedded.
+    batch.batch["student_top_k_ids"][0, 1, 0] = 151645
+    batch.batch["old_log_probs"] = torch.zeros(2, 2)
+    rollout = training.frozen_from_batch(batch, direct_ids=True)
+    config = configuration.default_training_config(
+        "models", arm=arm, student_path="student", dataset="train", prompts=2, responses=1,
+    )
+    active = {int(pair): None for pair in config["pairs"]}
+    parts = scoring.plan_rollout(rollout, active, 8, direct_ids=True)
+    for pair in parts:
+        parts[pair] = tuple(parts[pair])
+    replies = []
+    returned_scores = {}
+
+    def fake_route(pair, side):
+        strength = pair * (0.001 if side == "pre" else 0.003)
+        oracle = scoring.score_teacher_states(
+            DirectIDTeacher(strength), parts[pair], device="cpu", max_input_tokens=8, micro_batch_size=1,
+        )
+
+        def rpc(shards, settings):
+            assert [shard["row_ids"].tolist() for shard in shards] == [[0], [1]]
+            replies.clear()
+            for rank, (shard, (revision, budget, chunk)) in enumerate(zip(shards, settings, strict=True)):
+                teacher = DirectIDTeacher(strength)
+                scores, codes = sequence.score_teacher_sequences(
+                    teacher, shard, device="cpu", token_budget=budget, logit_chunk_size=1,
+                    vocab_size=teacher.config.vocab_size,
+                )
+                assert len(teacher.calls) == 1
+                assert teacher.calls[0][0] == ([[31, 32, 151667]] if rank == 0 else [[33, 34, 35]])
+                expected = torch.tensor([item.scores for item in oracle if item.batch == rank])
+                valid = rollout.response_mask[rank:rank + 1]
+                # The two FP32 normalizations use different reductions over 151,936 logits.
+                torch.testing.assert_close(scores[valid], expected, atol=1e-4, rtol=0)
+                model_input = {key: shard[key] for key in ("input_ids", "attention_mask", "position_ids")}
+                logits = teacher(**model_input, use_cache=False).logits[0, shard["predictors"][valid]].double()
+                precise = logits.log_softmax(-1).gather(-1, shard["candidate_ids"][valid])
+                torch.testing.assert_close(scores[valid], precise.float(), atol=2e-6, rtol=0)
+                assert not codes.any()
+                returned_scores[pair, side, rank] = scores
+                replies.append(sequence.SequenceReply(
+                    rank, revision, update.dense_payload_digest(shard, sequence.INPUT_FIELDS), scores, codes,
+                ))
+            return list(range(len(replies)))
+
+        return SimpleNamespace(world_size=2, score_direct_opd_sequences=rpc), oracle
+
+    monkeypatch.setitem(sys.modules, "ray", SimpleNamespace(
+        wait=lambda refs, **kwargs: (refs[-1:], refs[:-1]), get=lambda ref, **kwargs: replies[ref],
+    ))
+    groups, scores = {}, {}
+    for pair in active:
+        for side in ("pre", "post"):
+            groups[configuration.worker_role(pair, side)], scores[pair, side] = fake_route(pair, side)
+    trainer = SimpleNamespace(actor_rollout_wg=SimpleNamespace(world_size=2),
+                              config=SimpleNamespace(trainer=SimpleNamespace(default_local_dir=str(tmp_path))))
+    runtime = training.DenseTraining(trainer, config, config)
+    runtime.stop_workers = lambda: None
+    with monkeypatch.context() as before:
+        before.setattr(sequence, "_compact_rpc_tensor", lambda tensor: tensor)
+        unpacked = runtime.score(batch, active, groups, 1)
+        unpacked_scores = returned_scores.copy()
+    result = runtime.score(batch, active, groups, 1)
+    assert returned_scores.keys() == unpacked_scores.keys()
+    for key, value in returned_scores.items():
+        assert torch.equal(value, unpacked_scores[key])
+    for name, value in result.items():
+        assert torch.equal(value, unpacked[name])
+    shifts = [torch.tensor([row.scores for row in scores[pair, "post"]])
+              - torch.tensor([row.scores for row in scores[pair, "pre"]]) for pair in active]
+    expected = torch.stack(shifts).mean(dim=0)
+    torch.testing.assert_close(result["delta_log_ratio"][rollout.response_mask], expected, atol=2e-4, rtol=0)
+    torch.testing.assert_close(result["rm_scores"][rollout.response_mask],
+                               expected * rollout.student_q[rollout.response_mask], atol=3e-5, rtol=0)
+    assert not result["rm_scores"][~rollout.response_mask].any()
+    manifest, receipts = runtime.preparation
+    assert isinstance(manifest, update.SequenceUpdateManifest)
+    update.validate_shards(manifest, receipts)
+    with pytest.raises(update.UpdateRejected, match="Missing"):
+        update.validate_shards(manifest, receipts[:-1])
+
+
+def test_sequence_forward_restores_row_order_and_marks_invalid_prefix():
+    batch = student_think_batch()
+    batch.batch["attention_mask"][1] = torch.tensor([0, 0, 1, 1, 0])
+    batch.batch["responses"][0, 0] = batch.batch["input_ids"][0, 3] = DirectIDTeacher.config.vocab_size
+    rollout = training.frozen_from_batch(batch, direct_ids=True)
+    inputs = sequence.sequence_inputs(rollout, 8)
+    teacher = DirectIDTeacher(0.001)
+    scores, codes = sequence.score_teacher_sequences(
+        teacher, inputs, device="cpu", token_budget=3, logit_chunk_size=1, vocab_size=teacher.config.vocab_size,
+    )
+    assert [call[0] for call in teacher.calls] == [[[35]], [[31, 32, 0]]]
+    assert torch.isfinite(scores[[0, 1], [0, 0]]).all()
+    assert codes[0, 1].eq(sequence.PREFIX_RANGE).all() and scores[0, 1].isnan().all()
+    assert not codes[1].any() and not scores[1, 1].any()
+
+
+@pytest.mark.parametrize(("defect", "failed_side"), [
+    ("missing", "pre"), ("missing", "post"), ("misordered", "pre"), ("nonfinite", "pre"), ("out_of_range", "pre"),
+])
+def test_sequence_scoring_rejects_entire_step_and_preserves_rank_evidence(defect, failed_side, tmp_path, monkeypatch):
+    batch = student_think_batch()
+    batch.batch["old_log_probs"] = torch.zeros(2, 2)
+    if defect == "out_of_range":
+        batch.batch["student_top_k_ids"][1, 0, 0] = DirectIDTeacher.config.vocab_size
+    config = configuration.default_training_config(
+        "models", arm="E1", student_path="student", dataset="train", prompts=2, responses=1,
+    )
+    replies = []
+
+    def rpc(shards, settings):
+        replies.clear()
+        for rank, (shard, (revision, budget, chunk)) in enumerate(zip(shards, settings, strict=True)):
+            scores, codes = sequence.score_teacher_sequences(
+                DirectIDTeacher(0.001), shard, device="cpu", token_budget=budget, logit_chunk_size=chunk,
+                vocab_size=DirectIDTeacher.config.vocab_size,
+            )
+            replies.append(sequence.SequenceReply(
+                rank, revision, update.dense_payload_digest(shard, sequence.INPUT_FIELDS), scores, codes,
+            ))
+        return [0, 1]
+
+    def get(ref, **kwargs):
+        if ref == 1 and replies[ref].revision == config["pairs"]["1"][failed_side]["revision"]:
+            if defect == "missing":
+                raise RuntimeError("rank disconnected")
+            if defect == "misordered":
+                return replace(replies[ref], input_digest=replies[0].input_digest)
+            if defect == "nonfinite":
+                replies[ref].scores[0, 0, 0] = torch.nan
+        return replies[ref]
+
+    monkeypatch.setitem(sys.modules, "ray", SimpleNamespace(wait=lambda refs, **kwargs: (refs[:1], refs[1:]), get=get))
+    group = SimpleNamespace(world_size=2, score_direct_opd_sequences=rpc)
+    trainer = SimpleNamespace(actor_rollout_wg=SimpleNamespace(world_size=2),
+                              config=SimpleNamespace(trainer=SimpleNamespace(default_local_dir=str(tmp_path))))
+    runtime = training.DenseTraining(trainer, config, config)
+    stops = []
+    runtime.stop_workers = lambda: stops.append(True)
+    with pytest.raises(update.UpdateRejected, match="Dense scoring failed before update"):
+        runtime.score(batch, {1: None}, {"direct_opd_pair_1_pre": group, "direct_opd_pair_1_post": group}, 1)
+    assert stops == [True] and runtime.preparation is None and runtime.committed_step == 0
+    rows = [json.loads(line) for line in next(tmp_path.glob("failed_step_1_*.jsonl")).read_text().splitlines()]
+    failure = next(row for row in rows if row["kind"] == "teacher_sequence_failure")
+    assert failure["pair"] == 1 and failure["side"] == failed_side
+    captured = torch.load(next(tmp_path.glob("failed_step_1_*.pt")), weights_only=True)["scores_and_failures"]
+    assert captured[1, failed_side][0][0].isfinite().all()
+    if failed_side == "post":
+        assert captured[1, "pre"][0].isfinite().all()
+    if defect == "out_of_range":
+        assert failure["code"] == "TEACHER_ID_OUT_OF_RANGE"
+        assert failure["coordinate"] == [1, 0, 0, DirectIDTeacher.config.vocab_size]
+    else:
+        assert failure["code"] == "TEACHER_RPC_FAILED" and failure["rank"] == 1
 
 
 def test_default_run_identity_changes_with_training_data(tmp_path, monkeypatch):

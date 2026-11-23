@@ -1,0 +1,236 @@
+# Copyright 2024 Bytedance Ltd. and/or its affiliates
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Dense direct-ID Teacher scoring on whole causal trajectories."""
+
+from dataclasses import dataclass
+from time import monotonic
+
+import torch
+
+from .direct_opd_config import worker_role
+from .direct_opd_mapping import TOP_K
+from .direct_opd_update import _hash_json, dense_payload_digest
+
+OK, MISSING, PREFIX_RANGE, CANDIDATE_RANGE, NONFINITE = range(5)
+FAILURE_CODES = {
+    MISSING: "MISSING_TEACHER_SCORE", PREFIX_RANGE: "TEACHER_PREFIX_ID_OUT_OF_RANGE",
+    CANDIDATE_RANGE: "TEACHER_ID_OUT_OF_RANGE", NONFINITE: "NONFINITE_TEACHER_LOG_PROB",
+}
+INPUT_FIELDS = ("row_ids", "input_ids", "attention_mask", "position_ids", "predictors", "candidate_ids")
+
+
+def sequence_inputs(rollout, max_input_tokens):
+    if rollout.student_inputs is None:
+        raise ValueError("S2D direct IDs require Student forward inputs")
+    raw_ids, attention, positions = rollout.student_inputs
+    mask, candidates = rollout.response_mask, rollout.topk_ids
+    if (
+        raw_ids.ndim != 2 or raw_ids.shape != attention.shape or raw_ids.shape != positions.shape
+        or raw_ids.shape[0] != len(rollout.messages) or raw_ids.dtype != torch.long or positions.dtype != torch.long
+        or mask.ndim != 2 or mask.shape[0] != len(raw_ids) or mask.dtype != torch.bool
+        or candidates.shape != (*mask.shape, TOP_K) or candidates.dtype != torch.long
+        or rollout.student_log_probs.shape != candidates.shape or rollout.responses.shape != mask.shape
+        or rollout.responses.dtype != torch.long or not ((attention == 0) | (attention == 1)).all()
+        or (mask[:, 1:] & ~mask[:, :-1]).any() or not mask.any()
+    ):
+        raise ValueError("Invalid Student inputs, response mask or Top-16 coordinates")
+    prompt_width = raw_ids.shape[1] - mask.shape[1]
+    attention = attention.bool()
+    if (prompt_width < 1 or not torch.equal(attention[:, prompt_width:], mask)
+            or not torch.equal(raw_ids[:, prompt_width:][mask], rollout.responses[mask])):
+        raise ValueError("Student forward inputs and response coordinates do not align")
+    valid_ids = candidates[mask].sort(dim=-1).values
+    if (valid_ids < 0).any() or (valid_ids[:, 1:] == valid_ids[:, :-1]).any():
+        raise ValueError("Invalid or duplicate Student candidate ID")
+    if not rollout.student_log_probs[mask].isfinite().all():
+        raise ValueError("NONFINITE_STUDENT_LOG_PROB")
+
+    prompt_lengths = attention[:, :prompt_width].sum(-1)
+    active = mask.any(dim=-1)
+    if ((prompt_lengths == 0) & active).any():
+        raise ValueError("EMPTY_STUDENT_PREFIX")
+    # The last sampled token is never an input to a scored prediction.
+    lengths = (attention.sum(-1) - 1).masked_fill(~active, 1)
+    width = int(lengths.max())
+    if width > max_input_tokens:
+        raise ValueError("TEACHER_INPUT_LIMIT")
+    ids = raw_ids.new_zeros((len(mask), width))
+    pos = torch.zeros_like(ids)
+    for row in active.nonzero().flatten().tolist():
+        keep = attention[row].nonzero().flatten()[:-1]
+        ids[row, :len(keep)] = raw_ids[row, keep]
+        pos[row, :len(keep)] = positions[row, keep]
+    if (pos < 0).any():
+        raise ValueError("Invalid Student position IDs")
+    predictors = (prompt_lengths[:, None] - 1 + torch.arange(mask.shape[1])).masked_fill(~mask, -1)
+    return dict(zip(INPUT_FIELDS, (
+        torch.arange(len(mask)), ids, torch.arange(width) < lengths[:, None], pos, predictors, candidates,
+    ), strict=True))
+
+
+@torch.no_grad()
+def score_teacher_sequences(model, inputs, *, device, token_budget, logit_chunk_size, vocab_size):
+    """Forward each sequence once, then gather valid response rows in bounded FP32 chunks."""
+    ids = inputs["input_ids"].to(device)
+    attention = inputs["attention_mask"].to(device)
+    positions = inputs["position_ids"].to(device)
+    predictors = inputs["predictors"].to(device)
+    candidates = inputs["candidate_ids"].to(device)
+    scores = torch.zeros_like(candidates, dtype=torch.float32)
+    failures = torch.zeros_like(candidates, dtype=torch.uint8)
+    lengths = attention.sum(-1).cpu()
+    # The shared width gives every FSDP rank the same number of forwards.
+    rows_per_forward = max(1, token_budget // ids.shape[1])
+    if ids.shape[1] > token_budget or logit_chunk_size < 1:
+        raise ValueError("Teacher scoring budget cannot fit the input")
+    device_type = torch.device(device).type
+    for rows in lengths.argsort(stable=True).split(rows_per_forward):
+        width = int(lengths[rows[-1]])
+        rows = rows.to(device)
+        local_ids = ids[rows, :width]
+        bad_input = (local_ids < 0) | (local_ids >= vocab_size)
+        with torch.autocast(device_type=device_type, dtype=torch.bfloat16, enabled=device_type == "cuda"):
+            logits = model(
+                input_ids=local_ids.masked_fill(bad_input, 0), attention_mask=attention[rows, :width].long(),
+                position_ids=positions[rows, :width], use_cache=False,
+            ).logits
+        if logits.ndim != 3 or logits.shape[:2] != local_ids.shape:
+            raise ValueError("Unexpected Teacher model logits layout")
+        local_predictors = predictors[rows]
+        bad_prefixes = bad_input.cumsum(-1) > 0
+        for coords in (local_predictors >= 0).nonzero().split(logit_chunk_size):
+            if not coords.numel():
+                continue
+            local, time = coords.unbind(-1)
+            column = local_predictors[local, time]
+            target = candidates[rows[local], time]
+            in_vocab = (target >= 0) & (target < logits.shape[-1])
+            values = logits[local, column].float()
+            selected = values.gather(-1, target.masked_fill(~in_vocab, 0)) - values.logsumexp(-1, keepdim=True)
+            status = torch.where(in_vocab, torch.where(selected.isfinite(), OK, NONFINITE), CANDIDATE_RANGE)
+            status = status.masked_fill(bad_prefixes[local, column, None], PREFIX_RANGE)
+            failures[rows[local], time] = status.to(torch.uint8)
+            scores[rows[local], time] = selected.masked_fill(status != OK, float("nan"))
+        del logits
+    return scores.cpu(), failures.cpu()
+
+
+@dataclass(frozen=True)
+class SequenceReply:
+    rank: int
+    revision: str
+    input_digest: str
+    scores: torch.Tensor
+    failures: torch.Tensor
+
+
+class SequenceScoringError(ValueError):
+    def __init__(self, pair, side, code, detail, *, rank=None, rows=None, coordinate=None):
+        self.evidence = dict(pair=pair, side=side, code=code, rank=rank, rows=rows, coordinate=coordinate)
+        super().__init__(f"Pair {pair} {side}: {code}: {detail}")
+
+
+def _compact_rpc_tensor(tensor):
+    logical_bytes = tensor.numel() * tensor.element_size()
+    if tensor.is_contiguous() and tensor.storage_offset() == 0 and tensor.untyped_storage().nbytes() == logical_bytes:
+        return tensor
+    # Contiguous slices can still serialize their entire backing storage.
+    return tensor.clone(memory_format=torch.contiguous_format)
+
+
+def score_teacher_route(inputs, rollout, group, *, pair, side, revision, config, report, transport):
+    count = len(rollout.response_mask)
+    ranks = group.world_size
+    if ranks < 1 or count % ranks:
+        raise SequenceScoringError(pair, side, "TEACHER_SHARD_LAYOUT", "Batch must divide evenly across ranks")
+    scores = torch.full_like(rollout.student_log_probs, float("nan"), dtype=torch.float32)
+    failures = torch.full_like(scores, MISSING, dtype=torch.uint8)
+    report[pair, side] = (scores, failures)
+    rows_per_rpc = ranks * config["teacher_rpc_sequences_per_rank"]
+    settings = (revision, config["teacher_forward_token_budget"], config["teacher_logit_chunk_size"])
+    for start in range(0, count, rows_per_rpc):
+        end = min(count, start + rows_per_rpc)
+        # Bound the physical input width by the longest trajectory in this dispatch, shared by all ranks.
+        width = int(inputs["attention_mask"][start:end].sum(-1).max())
+        width = max(1, width)
+        chunk = {name: value[start:end] for name, value in inputs.items()}
+        for name in ("input_ids", "attention_mask", "position_ids"):
+            chunk[name] = chunk[name][:, :width]
+        shards = [
+            {name: _compact_rpc_tensor(value) for name, value in zip(chunk, values, strict=True)}
+            for values in zip(*(value.chunk(ranks) for value in chunk.values()), strict=True)
+        ]
+        expected = [dense_payload_digest(shard, INPUT_FIELDS) for shard in shards]
+        deadline = monotonic() + config["rpc_timeout"]
+        try:
+            refs = group.score_direct_opd_sequences(shards, [settings] * ranks)
+        except Exception as exc:
+            raise SequenceScoringError(pair, side, "TEACHER_RPC_FAILED", str(exc), rows=(start, end)) from exc
+        if len(refs) != ranks:
+            raise SequenceScoringError(pair, side, "TEACHER_RPC_FAILED", "Wrong number of rank refs", rows=(start, end))
+        pending = dict(zip(refs, range(ranks), strict=True))
+        if len(pending) != ranks:
+            raise SequenceScoringError(pair, side, "TEACHER_RPC_FAILED", "Duplicate rank refs", rows=(start, end))
+        while pending:
+            try:
+                ready, _ = transport.wait(list(pending), num_returns=1, timeout=max(0, deadline - monotonic()))
+            except Exception as exc:
+                raise SequenceScoringError(pair, side, "TEACHER_RPC_FAILED", str(exc), rows=(start, end)) from exc
+            if not ready or monotonic() >= deadline:
+                raise SequenceScoringError(
+                    pair, side, "TEACHER_RPC_TIMEOUT", f"Pending ranks: {list(pending.values())}", rows=(start, end),
+                )
+            ref = ready[0]
+            rank = pending.pop(ref)
+            rows = shards[rank]["row_ids"]
+            bounds = (int(rows[0]), int(rows[-1]) + 1)
+            try:
+                reply = transport.get(ref, timeout=max(0, deadline - monotonic()))
+                _accept_reply(reply, rank, revision, expected[rank], rollout.response_mask[rows])
+            except Exception as exc:
+                code = "TEACHER_RPC_TIMEOUT" if monotonic() >= deadline else "TEACHER_RPC_FAILED"
+                raise SequenceScoringError(pair, side, code, str(exc), rank=rank, rows=bounds) from exc
+            if monotonic() >= deadline:
+                raise SequenceScoringError(pair, side, "TEACHER_RPC_TIMEOUT", "Reply exceeded deadline",
+                                           rank=rank, rows=bounds)
+            scores[rows], failures[rows] = reply.scores, reply.failures
+        invalid = (failures[start:end] != OK) & rollout.response_mask[start:end].unsqueeze(-1)
+        if invalid.any():
+            row, t, j = invalid.nonzero()[0].tolist()
+            b = start + row
+            coordinate = (b, t, j, int(rollout.topk_ids[b, t, j]))
+            raise SequenceScoringError(
+                pair, side, FAILURE_CODES[int(failures[b, t, j])], "Invalid candidate score", coordinate=coordinate,
+            )
+    digest = dense_payload_digest({"scores": scores}, ("scores",))
+    return worker_role(pair, side), _hash_json((revision, digest))
+
+
+def _accept_reply(reply, rank, revision, digest, mask):
+    if not isinstance(reply, SequenceReply) or (
+        reply.rank, reply.revision, reply.input_digest
+    ) != (rank, revision, digest):
+        raise ValueError("Wrong rank, revision or ordered input digest")
+    shape = (*mask.shape, TOP_K)
+    if (reply.scores.shape != shape or reply.failures.shape != shape
+            or reply.scores.dtype != torch.float32 or reply.failures.dtype != torch.uint8):
+        raise ValueError("Wrong candidate score shape or dtype")
+    valid_scores, valid_codes = reply.scores[mask], reply.failures[mask]
+    if not ((valid_codes == OK) | ((valid_codes >= PREFIX_RANGE) & (valid_codes <= NONFINITE))).all():
+        raise ValueError("Unknown Teacher failure code")
+    if (valid_scores.isfinite() != (valid_codes == OK)).any():
+        raise ValueError("Missing or non-finite Teacher score without a failure code")
+    if reply.scores[~mask].any() or reply.failures[~mask].any():
+        raise ValueError("Teacher returned scores for response padding")

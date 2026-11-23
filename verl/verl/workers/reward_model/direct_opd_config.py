@@ -59,6 +59,9 @@ def default_training_config(model_root, *, arm, student_path, dataset, prompts, 
         "rpc_timeout": 120,
         "rpc_batch_size": 16,
         "teacher_micro_batch_size": 1,
+        "teacher_rpc_sequences_per_rank": 8,
+        "teacher_forward_token_budget": 8192,
+        "teacher_logit_chunk_size": 64,
     }
 
 

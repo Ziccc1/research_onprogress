@@ -2149,6 +2149,31 @@ class RewardModelWorker(Worker, DistProfilerExtension):
         )
         return self.rank, revision, scores
 
+    @register(dispatch_mode=Dispatch.DP_COMPUTE, blocking=False)
+    def score_direct_opd_sequences(self, inputs, settings):
+        """Each FSDP rank scores a different, equally sized shard of Student sequences."""
+        from pathlib import Path
+
+        from verl.workers.reward_model.direct_opd_sequence import INPUT_FIELDS, SequenceReply, score_teacher_sequences
+        from verl.workers.reward_model.direct_opd_update import dense_payload_digest
+
+        revision, token_budget, logit_chunk_size = settings
+        model_path = Path(self.config.model.path)
+        if (
+            not model_path.is_dir() or model_path.name != revision
+            or self.use_ulysses_sp or self.use_remove_padding or self.use_fused_kernels
+            or getattr(self, "_do_switch_chat_template", False)
+        ):
+            raise ValueError("Direct-OPD requires a pinned local model and plain Teacher forward")
+        digest = dense_payload_digest(inputs, INPUT_FIELDS)
+        self.reward_module.eval()
+        scores, failures = score_teacher_sequences(
+            self.reward_module, inputs, device=torch.device(get_device_name(), get_device_id()),
+            token_budget=token_budget, logit_chunk_size=logit_chunk_size,
+            vocab_size=self.reward_module.config.vocab_size,
+        )
+        return SequenceReply(self.rank, revision, digest, scores, failures)
+
 
     def _forward_micro_batch(
         self,

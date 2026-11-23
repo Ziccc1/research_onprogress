@@ -490,7 +490,6 @@ def prepare_dense_reward(report, rollout, pairs):
     ]
     if not coordinates or coordinates != list(report):
         raise ValueError("Teacher reports must cover original ordered Student coordinates")
-    delta = torch.zeros_like(rollout.student_log_probs, dtype=torch.float32)
     values = []
     for key in coordinates:
         sides = report[key]
@@ -498,7 +497,12 @@ def prepare_dense_reward(report, rollout, pairs):
             raise ValueError(f"Incomplete Dense Teacher scores at {key}: {sides}")
         shifts = [sides[pair]["shift"] for pair in pairs]
         values.append(shifts[0] if len(shifts) == 1 else 0.5 * shifts[0] + 0.5 * shifts[1])
-    delta[rollout.response_mask] = torch.as_tensor(values, dtype=delta.dtype).reshape(-1, TOP_K)
+    return dense_reward_from_shifts(rollout, torch.as_tensor(values, dtype=torch.float32).reshape(-1, TOP_K))
+
+
+def dense_reward_from_shifts(rollout, shifts):
+    delta = torch.zeros_like(rollout.student_log_probs, dtype=torch.float32)
+    delta[rollout.response_mask] = shifts
     weights = rollout.student_q
     reward = torch.zeros_like(delta)
     reward[rollout.response_mask] = weights[rollout.response_mask] * delta[rollout.response_mask]
