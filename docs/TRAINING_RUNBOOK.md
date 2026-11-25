@@ -117,7 +117,9 @@ EVALUATION_SPLIT=validation EVALUATION_SEED=REGISTERED_INTEGER \
 
 训练入口默认用 console。E1–E3 每个成功提交步在本地日志记录各已启用来源的 `research/pairN/8`、`weighted_reward_state_mean`，E3 同批再记录 Ensemble。#35–37 同时输出 `research/candidate_reward/*` 和 `research/state_reward/*`，各自附有效样本数。输入为原 `q×Δ` 和 Dense mask。Candidate 口径保留有效零，State 口径先对 K 求和，两者都排除 padding。 `timing_s/direct_opd_scoring` 是 Driver 的评分总时长，含计划与 RPC。 `timing_s/direct_opd_rpc/pairN_pre|post` 是各侧各 RPC wall time 的和，含 Worker 与 Driver 收包/校验。
 
-在 E3 配置中将 `metrics_interval` 和 `metrics_max_states` 都设为已登记正整数，并填写已批准的 `tau` 与 `epsilon`，即可在指定成功步上从当前批有效状态等间隔抽样，记录 `research/periodic/*` 的均值、有效状态数和 NA 比例。默认两个参数都为 0。在线样本随当前 Student 变化，#9/#11/#14 的正式定义仍待确认。
+快捷入口的 E3 每 20 个成功更新步从当前训练批的有效状态中等间隔取最多 1,024 个状态。直接使用已经算好的两组原始 Top-16 Shift，记录 `research/periodic/10/mean/state_mean`（余弦）和 `research/periodic/17/total/state_mean`（Student 加权双 Active 同向概率）。#17 同时记录 `positive` 和 `negative`，#22 记录双 Active 的 Student 概率质量。日志保留各口径的有效状态数和 NA 比例，无有效状态时省略均值。该在线诊断使用 `tau=0`、`epsilon=1e-8` 并记录取值。正式机制分析的阈值继续按指标字典登记。
+
+登记训练可独立启用完整周期指标。在配置中将 `metrics_interval` 和 `metrics_max_states` 都设为已登记正整数，并填写已批准的 `tau` 与 `epsilon`。登记配置默认的两个周期参数都为 0。在线样本随当前 Student 变化，#9/#11/#14 的正式定义仍待确认。
 
 本地离线命令从 S2D-OPD 根目录运行，并使用项目 Python 环境。
 

@@ -259,6 +259,7 @@ class DenseTraining:
             self.research_metrics.update(training_research_metrics(
                 report, rollout, tensors, tau=self.config.get("tau"), epsilon=self.config.get("epsilon"),
                 max_states=max_states, pair_shifts=pair_shifts,
+                directional_only=self.config.get("directional_metrics_only", False),
             ))
         except (ValueError, RuntimeError, ArithmeticError, TypeError) as exc:
             warnings.warn(f"Could not summarize Direct-OPD research metrics at step {step}: {exc}", stacklevel=2)

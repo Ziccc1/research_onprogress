@@ -28,7 +28,7 @@ PENDING = frozenset({9, 11, 14, 32, 33, 34, 35, 36, 37, 38, 39, 41, 42})
 METRIC_IDS = tuple(range(1, 44))
 
 
-def state_metrics(d1, d2, q, *, tau: float, epsilon: float, candidate_geometry=False) -> dict:
+def state_metrics(d1, d2, q, *, tau: float, epsilon: float, candidate_geometry=False, directional_only=False) -> dict:
     """Original ordered Top-K vectors for a single complete State."""
     if not math.isfinite(tau) or tau < 0 or not math.isfinite(epsilon) or epsilon <= 0:
         raise ValueError("Require a registered nonnegative tau and positive epsilon")
@@ -42,9 +42,6 @@ def state_metrics(d1, d2, q, *, tau: float, epsilon: float, candidate_geometry=F
 
     def ratio(n, d, minimum=0.0):
         return n / d if d > minimum else None
-
-    def magnitudes(v):
-        return (v.abs().sum().item(), v.norm().item(), v.std(unbiased=False).item())
 
     def fraction(mask):
         return mask.double().mean().item()
@@ -65,12 +62,25 @@ def state_metrics(d1, d2, q, *, tau: float, epsilon: float, candidate_geometry=F
     shared, exclusive, inactive = a & b, a ^ b, ~(a | b)
     positive = shared & (x > 0) & (y > 0)
     negative = shared & (x < 0) & (y < 0)
+    subsets = (positive, negative, positive | negative)
+    labels = ("positive", "negative", "total")
+    shared_mass = mass(shared)
+    nx, ny = x.norm().item(), y.norm().item()
+    direction = {
+        10: x.dot(y).item() / (nx * ny + epsilon) if min(nx, ny) > epsilon else None,
+        17: {label: ratio(mass(mask), shared_mass, epsilon) for label, mask in zip(labels, subsets, strict=True)},
+        22: shared_mass,
+    }
+    if directional_only:
+        return direction
+
     raw_conflict = ((x > 0) & (y < 0)) | ((x < 0) & (y > 0))
     conflict = shared & raw_conflict
     overlap = weights * torch.minimum(x.abs(), y.abs())
-    l1x, nx, sdx = magnitudes(x)
-    l1y, ny, sdy = magnitudes(y)
-    l1e, ne, sde = magnitudes((x + y) * 0.5)
+    ensemble = (x + y) * 0.5
+    l1x, sdx = x.abs().sum().item(), x.std(unbiased=False).item()
+    l1y, sdy = y.abs().sum().item(), y.std(unbiased=False).item()
+    l1e, ne, sde = ensemble.abs().sum().item(), ensemble.norm().item(), ensemble.std(unbiased=False).item()
     rx, ry = rank(x), rank(y)
     denom = (weights * (x.abs() + y.abs())).sum().item()
     raw = overlap[raw_conflict].sum().item()
@@ -87,14 +97,12 @@ def state_metrics(d1, d2, q, *, tau: float, epsilon: float, candidate_geometry=F
         }
         for v, l1, norm, sd in ((x, l1x, nx, sdx), (y, l1y, ny, sdy))
     ]
-    subsets = (positive, negative, positive | negative)
-    labels = ("positive", "negative", "total")
     out = dict.fromkeys(METRIC_IDS)
     out.update(dict.fromkeys(PENDING, PENDING_DEFINITION))
     out.update({number: [row[number] for row in individual] for number in range(1, 9)})
+    out.update(direction)
     out.update(
         {
-            10: x.dot(y).item() / (nx * ny + epsilon) if min(nx, ny) > epsilon else None,
             12: ratio(rx.dot(ry).item(), rx.norm().item() * ry.norm().item()),
             13: (x - y).norm().item(),
             15: nx / (ny + epsilon) if ny > epsilon else None,
@@ -102,14 +110,12 @@ def state_metrics(d1, d2, q, *, tau: float, epsilon: float, candidate_geometry=F
                 label: ratio(mask.sum().item(), shared.sum().item())
                 for label, mask in zip(labels, subsets, strict=True)
             },
-            17: {label: ratio(mass(mask), mass(shared), epsilon) for label, mask in zip(labels, subsets, strict=True)},
             18: fraction(shared),
             19: {"total": fraction(exclusive), "pair1_only": fraction(a & ~b), "pair2_only": fraction(b & ~a)},
             20: {"full": fraction(conflict), "shared": ratio(conflict.sum().item(), shared.sum().item())},
             21: fraction(inactive),
-            22: mass(shared),
             23: {"total": mass(exclusive), "pair1_only": mass(a & ~b), "pair2_only": mass(b & ~a)},
-            24: {"full": mass(conflict), "shared": ratio(mass(conflict), mass(shared), epsilon)},
+            24: {"full": mass(conflict), "shared": ratio(mass(conflict), shared_mass, epsilon)},
             25: fraction(a | b),
             26: {"active": overlap[conflict].sum().item(), "raw": raw},
             27: l1e,
@@ -122,7 +128,7 @@ def state_metrics(d1, d2, q, *, tau: float, epsilon: float, candidate_geometry=F
     )
     if candidate_geometry:
         out[9] = {}
-        for label, vector in (("pair1", x), ("pair2", y), ("ensemble", (x + y) * 0.5)):
+        for label, vector in (("pair1", x), ("pair2", y), ("ensemble", ensemble)):
             absolute = vector.abs()
             total = absolute.sum().item()
             if total <= epsilon:
@@ -160,7 +166,9 @@ def reward_sample_metrics(reward, response_mask):
     return result
 
 
-def training_research_metrics(report, rollout, tensors, *, tau, epsilon, max_states, pair_shifts=None):
+def training_research_metrics(
+    report, rollout, tensors, *, tau, epsilon, max_states, pair_shifts=None, directional_only=False,
+):
     """Summarize a complete score report without changing its tensors or order."""
     mask = rollout.response_mask
     weights = rollout.student_q[mask]
@@ -190,7 +198,7 @@ def training_research_metrics(report, rollout, tensors, *, tau, epsilon, max_sta
         for idx in (i * states // sampled for i in range(sampled)):
             stats = state_metrics(
                 shifts["pair1"][idx], shifts["pair2"][idx], weights[idx],
-                tau=tau, epsilon=epsilon, candidate_geometry=True,
+                tau=tau, epsilon=epsilon, candidate_geometry=not directional_only, directional_only=directional_only,
             )
             for number, value in stats.items():
                 if value == PENDING_DEFINITION or number in (38, 39, 40, 41, 42):
@@ -202,6 +210,9 @@ def training_research_metrics(report, rollout, tensors, *, tau, epsilon, max_sta
                 for label, item in entries.items():
                     values[f"{number}/{label}"].append(item)
         result["research/periodic/sampled_states"] = sampled
+        if directional_only:
+            result["research/periodic/tau"] = tau
+            result["research/periodic/epsilon"] = epsilon
         for key, items in values.items():
             valid = [value for value in items if value is not None]
             result[f"research/periodic/{key}/valid_states"] = len(valid)
