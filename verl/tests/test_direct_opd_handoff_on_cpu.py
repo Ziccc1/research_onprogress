@@ -240,8 +240,10 @@ def test_sequence_rpc_sends_compact_shards_without_changing_request():
     torch.testing.assert_close(dense, strided)
 
 
-@pytest.mark.parametrize("arm", ["E1", "E2", "E3"])
-def test_sequence_training_matches_prefix_oracle_and_shards_by_response(arm, tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("arm", "step"), [("E1", 1), ("E2", 1), ("E3", 19), ("E3", 20)],
+)
+def test_sequence_training_matches_prefix_oracle_and_shards_by_response(arm, step, tmp_path, monkeypatch):
     batch = student_think_batch()
     batch.batch["responses"][0, 1] = batch.batch["input_ids"][0, -1] = 151645  # EOS is scored, never embedded.
     batch.batch["student_top_k_ids"][0, 1, 0] = 151645
@@ -302,16 +304,26 @@ def test_sequence_training_matches_prefix_oracle_and_shards_by_response(arm, tmp
                               config=SimpleNamespace(trainer=SimpleNamespace(default_local_dir=str(tmp_path))))
     runtime = training.DenseTraining(trainer, config, config)
     runtime.stop_workers = lambda: None
+    monitor_step = arm == "E3" and step == 20
     with monkeypatch.context() as before:
         before.setattr(sequence, "_compact_rpc_tensor", lambda tensor: tensor)
-        unpacked = runtime.score(batch, active, groups, 1)
+        unpacked = runtime.score(batch, active, groups, step - 1 if monitor_step else step)
         unpacked_scores = returned_scores.copy()
-    result = runtime.score(batch, active, groups, 1)
+        assert not any(key.startswith("research/periodic/") for key in runtime.research_metrics)
+    result = runtime.score(batch, active, groups, step)
     assert returned_scores.keys() == unpacked_scores.keys()
     for key, value in returned_scores.items():
         assert torch.equal(value, unpacked_scores[key])
     for name, value in result.items():
         assert torch.equal(value, unpacked[name])
+    monitored = {key for key in runtime.research_metrics if key.startswith("research/periodic/")}
+    if monitor_step:
+        assert "research/periodic/10/mean/state_mean" in monitored
+        assert "research/periodic/17/total/state_mean" in monitored
+        assert runtime.research_metrics["research/periodic/sampled_states"] == 3
+        assert not any(key.startswith("research/periodic/12/") for key in monitored)
+    else:
+        assert not monitored
     shifts = [torch.tensor([row.scores for row in scores[pair, "post"]])
               - torch.tensor([row.scores for row in scores[pair, "pre"]]) for pair in active]
     expected = torch.stack(shifts).mean(dim=0)
@@ -548,6 +560,20 @@ def test_empty_denominators_and_ranking():
     assert opposite[12] == pytest.approx(-1)
     with pytest.raises(ValueError, match="normalized"):
         metrics.state_metrics([1], [1], [0.5], tau=0, epsilon=1e-9)
+
+
+def test_direction_monitor_reuses_dictionary_formulas_and_handles_na():
+    x, y, q = [1.0, -2.0, 0.0, 1.0], [2.0, -1.0, 3.0, -1.0], [0.1, 0.2, 0.3, 0.4]
+    settings = {"tau": 0.5, "epsilon": 1e-8}
+    direction = metrics.state_metrics(x, y, q, directional_only=True, **settings)
+    all_metrics = metrics.state_metrics(x, y, q, **settings)
+    assert set(direction) == {10, 17, 22}
+    assert direction == {key: all_metrics[key] for key in direction}
+    assert direction[10] == pytest.approx(3 / (math.sqrt(6 * 15) + settings["epsilon"]))
+    assert direction[17] == pytest.approx({"positive": 1 / 7, "negative": 2 / 7, "total": 3 / 7})
+    assert direction[22] == pytest.approx(0.7)
+    zero = metrics.state_metrics(x, [0.0] * 4, q, directional_only=True, **settings)
+    assert zero == {10: None, 17: {"positive": None, "negative": None, "total": None}, 22: 0.0}
 
 
 def test_geometry_and_l2_attenuation_without_candidate_conflict():

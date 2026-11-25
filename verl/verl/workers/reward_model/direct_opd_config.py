@@ -48,7 +48,7 @@ def default_training_config(model_root, *, arm, student_path, dataset, prompts, 
             "pre": snapshot(root / "OpenMath-Nemotron-1.5B" / "59280da0e5508b98f4ae90e8886442f28ed561cb"),
             "post": snapshot(root / "QuestA-Nemotron-1.5B" / "5c0f7ec8aec547b31af6e125ea57e30622612a15"),
         }
-    return {
+    config = {
         "student": snapshot(Path(student_path)),
         "pairs": pairs,
         "dataset": str(dataset),
@@ -63,6 +63,12 @@ def default_training_config(model_root, *, arm, student_path, dataset, prompts, 
         "teacher_forward_token_budget": 8192,
         "teacher_logit_chunk_size": 64,
     }
+    if arm == "E3":
+        # Diagnostic defaults for the launcher. Formal analysis registers its own thresholds.
+        config.update(
+            metrics_interval=20, metrics_max_states=1024, tau=0.0, epsilon=1e-8, directional_metrics_only=True,
+        )
+    return config
 
 
 def read_config(filename, *, arm):
