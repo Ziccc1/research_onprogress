@@ -2,12 +2,12 @@
 set -euo pipefail
 
 if [ "$#" -gt 1 ]; then
-  printf '%s\n' 'Usage: bash scripts/Multi-Direct-OPD.sh [E1|E2|E3]' >&2
+  printf '%s\n' 'Usage: bash scripts/Multi-Direct-OPD.sh [E1|E2|E3|JUSTRL_THEN_QUESTA|QUESTA_THEN_JUSTRL]' >&2
   exit 2
 fi
 case "${1:-E3}" in
-  E1|E2|E3) export DIRECT_OPD_TRAINING_ARM="${1:-E3}" ;;
-  *) printf '%s\n' 'Choose training arm E1, E2, or E3' >&2; exit 2 ;;
+  E1|E2|E3|JUSTRL_THEN_QUESTA|QUESTA_THEN_JUSTRL) export DIRECT_OPD_TRAINING_ARM="${1:-E3}" ;;
+  *) printf '%s\n' "Unknown Direct-OPD training arm: $1" >&2; exit 2 ;;
 esac
 
 repo=$(cd "$(dirname "$0")/.." && pwd)

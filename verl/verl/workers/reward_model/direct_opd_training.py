@@ -204,6 +204,14 @@ class DenseTraining:
             except Exception as exc:
                 warnings.warn(f"Could not stop a Dense worker after update {update_id}: {exc}", stacklevel=2)
 
+    def teacher_pairs_for_step(self, resources, step):
+        schedule = self.config.get("pair_schedule")
+        if schedule is None:
+            return tuple(sorted(resources))
+        if not 1 <= step <= schedule[-1][0]:
+            raise ValueError(f"Training step {step} is outside the Teacher schedule")
+        return next((pair,) for last_step, pair in schedule if step <= last_step)
+
     def score(self, batch, resources, teacher_groups, step):
         self.preparation = None
         self.research_metrics = {}
@@ -211,17 +219,18 @@ class DenseTraining:
         sequence_report, pair_shifts, rpc_seconds = {}, None, {}
         direct_ids = self.config.get("contract") == S2D_DIRECT_IDS
         try:
+            active_pairs = self.teacher_pairs_for_step(resources, step)
             rollout = frozen_from_batch(batch, direct_ids=direct_ids)
             self.pending_tokens = int(rollout.response_mask.sum().item())
             started = monotonic()
             if direct_ids:
                 tensors, pair_shifts, shards = self.score_sequences(
-                    rollout, teacher_groups, sequence_report, rpc_seconds,
+                    rollout, teacher_groups, sequence_report, rpc_seconds, active_pairs,
                 )
             else:
                 scorer = configured_scorer(self.config, teacher_groups, self.stop_workers)
                 score_rollout(rollout, resources, scorer, self.config, report=report)
-                tensors = prepare_dense_reward(report, rollout, tuple(sorted(resources)))
+                tensors = prepare_dense_reward(report, rollout, active_pairs)
                 rpc_seconds = getattr(scorer, "rpc_seconds", {})
             scoring_seconds = monotonic() - started
             scored_input = {
@@ -231,7 +240,7 @@ class DenseTraining:
             ranks = tuple(str(rank) for rank in range(self.actor.world_size))
             if direct_ids:
                 manifest = SequenceUpdateManifest(
-                    str(step), ranks, self.scored_payload, tuple(sorted(resources)), shards,
+                    str(step), ranks, self.scored_payload, active_pairs, shards,
                 )
             else:
                 manifest, shards = prepare_update(report, scorer.routes, step, ranks)
@@ -241,13 +250,15 @@ class DenseTraining:
             if rollout is not None:
                 try:
                     write_failed_batch(
-                        self.checkpoint_root, step, rollout, report, exc, required_pairs=resources.keys(),
+                        self.checkpoint_root, step, rollout, report, exc, required_pairs=active_pairs,
                         sequence_report=sequence_report,
                     )
                 except OSError as log_error:
                     warnings.warn(f"Could not save failed Dense batch: {log_error}", stacklevel=2)
             raise UpdateRejected(f"Dense scoring failed before update {step}: {exc}") from exc
         self.preparation = (manifest, shards)
+        if self.config.get("pair_schedule") is not None:
+            self.research_metrics["training/active_teacher_pair"] = active_pairs[0]
         self.research_metrics["timing_s/direct_opd_scoring"] = scoring_seconds
         self.research_metrics.update({
             f"timing_s/direct_opd_rpc/{role}": seconds
@@ -265,14 +276,14 @@ class DenseTraining:
             warnings.warn(f"Could not summarize Direct-OPD research metrics at step {step}: {exc}", stacklevel=2)
         return tensors
 
-    def score_sequences(self, rollout, groups, report, rpc_seconds):
+    def score_sequences(self, rollout, groups, report, rpc_seconds, active_pairs):
         import ray
 
         inputs = sequence_inputs(rollout, self.config["max_input_tokens"])
         mask = rollout.response_mask
         receipts, shifts = [], {}
-        for name, section in self.config["pairs"].items():
-            pair = int(name)
+        for pair in active_pairs:
+            section = self.config["pairs"][str(pair)]
             for side in ("pre", "post"):
                 start = monotonic()
                 role = worker_role(pair, side)
@@ -341,6 +352,10 @@ class DenseTraining:
         return self.max_tokens is None or (
             self.committed_tokens + int(batch.batch["response_mask"].sum().item()) <= self.max_tokens
         )
+
+    def checkpoint_at_teacher_switch(self, step):
+        schedule = self.config.get("pair_schedule")
+        return schedule is not None and step == schedule[0][0]
 
     def checkpoint_before_budget_risk(self, maximum_next_batch):
         return self.max_tokens is not None and self.max_tokens - self.committed_tokens < maximum_next_batch
