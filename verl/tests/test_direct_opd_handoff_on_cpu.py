@@ -241,9 +241,21 @@ def test_sequence_rpc_sends_compact_shards_without_changing_request():
 
 
 @pytest.mark.parametrize(
-    ("arm", "step"), [("E1", 1), ("E2", 1), ("E3", 19), ("E3", 20)],
+    ("arm", "step", "expected_pairs"),
+    [
+        ("E1", 1, (1,)),
+        ("E2", 1, (2,)),
+        ("E3", 19, (1, 2)),
+        ("E3", 20, (1, 2)),
+        ("JUSTRL_THEN_QUESTA", 150, (1,)),
+        ("JUSTRL_THEN_QUESTA", 151, (2,)),
+        ("QUESTA_THEN_JUSTRL", 150, (2,)),
+        ("QUESTA_THEN_JUSTRL", 151, (1,)),
+    ],
 )
-def test_sequence_training_matches_prefix_oracle_and_shards_by_response(arm, step, tmp_path, monkeypatch):
+def test_sequence_training_matches_prefix_oracle_and_shards_by_response(
+    arm, step, expected_pairs, tmp_path, monkeypatch,
+):
     batch = student_think_batch()
     batch.batch["responses"][0, 1] = batch.batch["input_ids"][0, -1] = 151645  # EOS is scored, never embedded.
     batch.batch["student_top_k_ids"][0, 1, 0] = 151645
@@ -252,8 +264,8 @@ def test_sequence_training_matches_prefix_oracle_and_shards_by_response(arm, ste
     config = configuration.default_training_config(
         "models", arm=arm, student_path="student", dataset="train", prompts=2, responses=1,
     )
-    active = {int(pair): None for pair in config["pairs"]}
-    parts = scoring.plan_rollout(rollout, active, 8, direct_ids=True)
+    resources = {int(pair): None for pair in config["pairs"]}
+    parts = scoring.plan_rollout(rollout, resources, 8, direct_ids=True)
     for pair in parts:
         parts[pair] = tuple(parts[pair])
     replies = []
@@ -297,7 +309,7 @@ def test_sequence_training_matches_prefix_oracle_and_shards_by_response(arm, ste
         wait=lambda refs, **kwargs: (refs[-1:], refs[:-1]), get=lambda ref, **kwargs: replies[ref],
     ))
     groups, scores = {}, {}
-    for pair in active:
+    for pair in resources:
         for side in ("pre", "post"):
             groups[configuration.worker_role(pair, side)], scores[pair, side] = fake_route(pair, side)
     trainer = SimpleNamespace(actor_rollout_wg=SimpleNamespace(world_size=2),
@@ -307,11 +319,23 @@ def test_sequence_training_matches_prefix_oracle_and_shards_by_response(arm, ste
     monitor_step = arm == "E3" and step == 20
     with monkeypatch.context() as before:
         before.setattr(sequence, "_compact_rpc_tensor", lambda tensor: tensor)
-        unpacked = runtime.score(batch, active, groups, step - 1 if monitor_step else step)
+        unpacked = runtime.score(batch, resources, groups, step - 1 if monitor_step else step)
         unpacked_scores = returned_scores.copy()
         assert not any(key.startswith("research/periodic/") for key in runtime.research_metrics)
-    result = runtime.score(batch, active, groups, step)
-    assert returned_scores.keys() == unpacked_scores.keys()
+    returned_scores.clear()
+    result = runtime.score(batch, resources, groups, step)
+    assert returned_scores.keys() == unpacked_scores.keys() == {
+        (pair, side, rank) for pair in expected_pairs for side in ("pre", "post") for rank in (0, 1)
+    }
+    if "pair_schedule" in config:
+        assert runtime.research_metrics["training/active_teacher_pair"] == expected_pairs[0]
+        baseline_config = configuration.default_training_config(
+            "models", arm=f"E{expected_pairs[0]}", student_path="student", dataset="train", prompts=2, responses=1,
+        )
+        baseline = training.DenseTraining(trainer, baseline_config, baseline_config)
+        baseline_result = baseline.score(batch, dict.fromkeys(expected_pairs), groups, step)
+        for name, value in result.items():
+            assert torch.equal(value, baseline_result[name])
     for key, value in returned_scores.items():
         assert torch.equal(value, unpacked_scores[key])
     for name, value in result.items():
@@ -325,7 +349,7 @@ def test_sequence_training_matches_prefix_oracle_and_shards_by_response(arm, ste
     else:
         assert not monitored
     shifts = [torch.tensor([row.scores for row in scores[pair, "post"]])
-              - torch.tensor([row.scores for row in scores[pair, "pre"]]) for pair in active]
+              - torch.tensor([row.scores for row in scores[pair, "pre"]]) for pair in expected_pairs]
     expected = torch.stack(shifts).mean(dim=0)
     torch.testing.assert_close(result["delta_log_ratio"][rollout.response_mask], expected, atol=2e-4, rtol=0)
     torch.testing.assert_close(result["rm_scores"][rollout.response_mask],
@@ -333,6 +357,7 @@ def test_sequence_training_matches_prefix_oracle_and_shards_by_response(arm, ste
     assert not result["rm_scores"][~rollout.response_mask].any()
     manifest, receipts = runtime.preparation
     assert isinstance(manifest, update.SequenceUpdateManifest)
+    assert manifest.pairs == expected_pairs
     update.validate_shards(manifest, receipts)
     with pytest.raises(update.UpdateRejected, match="Missing"):
         update.validate_shards(manifest, receipts[:-1])
@@ -357,13 +382,18 @@ def test_sequence_forward_restores_row_order_and_marks_invalid_prefix():
 @pytest.mark.parametrize(("defect", "failed_side"), [
     ("missing", "pre"), ("missing", "post"), ("misordered", "pre"), ("nonfinite", "pre"), ("out_of_range", "pre"),
 ])
-def test_sequence_scoring_rejects_entire_step_and_preserves_rank_evidence(defect, failed_side, tmp_path, monkeypatch):
+@pytest.mark.parametrize(("arm", "step", "pair"), [
+    ("E1", 1, 1), ("JUSTRL_THEN_QUESTA", 151, 2), ("QUESTA_THEN_JUSTRL", 151, 1),
+])
+def test_sequence_scoring_rejects_entire_step_and_preserves_rank_evidence(
+    defect, failed_side, arm, step, pair, tmp_path, monkeypatch,
+):
     batch = student_think_batch()
     batch.batch["old_log_probs"] = torch.zeros(2, 2)
     if defect == "out_of_range":
         batch.batch["student_top_k_ids"][1, 0, 0] = DirectIDTeacher.config.vocab_size
     config = configuration.default_training_config(
-        "models", arm="E1", student_path="student", dataset="train", prompts=2, responses=1,
+        "models", arm=arm, student_path="student", dataset="train", prompts=2, responses=1,
     )
     replies = []
 
@@ -380,7 +410,7 @@ def test_sequence_scoring_rejects_entire_step_and_preserves_rank_evidence(defect
         return [0, 1]
 
     def get(ref, **kwargs):
-        if ref == 1 and replies[ref].revision == config["pairs"]["1"][failed_side]["revision"]:
+        if ref == 1 and replies[ref].revision == config["pairs"][str(pair)][failed_side]["revision"]:
             if defect == "missing":
                 raise RuntimeError("rank disconnected")
             if defect == "misordered":
@@ -396,16 +426,20 @@ def test_sequence_scoring_rejects_entire_step_and_preserves_rank_evidence(defect
     runtime = training.DenseTraining(trainer, config, config)
     stops = []
     runtime.stop_workers = lambda: stops.append(True)
+    runtime.committed_step = step - 1
+    resources = {int(name): None for name in config["pairs"]}
+    groups = {configuration.worker_role(pair, side): group for side in ("pre", "post")}
     with pytest.raises(update.UpdateRejected, match="Dense scoring failed before update"):
-        runtime.score(batch, {1: None}, {"direct_opd_pair_1_pre": group, "direct_opd_pair_1_post": group}, 1)
-    assert stops == [True] and runtime.preparation is None and runtime.committed_step == 0
-    rows = [json.loads(line) for line in next(tmp_path.glob("failed_step_1_*.jsonl")).read_text().splitlines()]
+        runtime.score(batch, resources, groups, step)
+    assert stops == [True] and runtime.preparation is None and runtime.committed_step == step - 1
+    rows = [json.loads(line) for line in next(tmp_path.glob(f"failed_step_{step}_*.jsonl")).read_text().splitlines()]
     failure = next(row for row in rows if row["kind"] == "teacher_sequence_failure")
-    assert failure["pair"] == 1 and failure["side"] == failed_side
-    captured = torch.load(next(tmp_path.glob("failed_step_1_*.pt")), weights_only=True)["scores_and_failures"]
-    assert captured[1, failed_side][0][0].isfinite().all()
+    assert failure["pair"] == pair and failure["side"] == failed_side
+    captured = torch.load(next(tmp_path.glob(f"failed_step_{step}_*.pt")), weights_only=True)["scores_and_failures"]
+    assert {scored_pair for scored_pair, _ in captured} == {pair}
+    assert captured[pair, failed_side][0][0].isfinite().all()
     if failed_side == "post":
-        assert captured[1, "pre"][0].isfinite().all()
+        assert captured[pair, "pre"][0].isfinite().all()
     if defect == "out_of_range":
         assert failure["code"] == "TEACHER_ID_OUT_OF_RANGE"
         assert failure["coordinate"] == [1, 0, 0, DirectIDTeacher.config.vocab_size]
@@ -719,6 +753,70 @@ class MockActors:
             self.optimizers[rank].load_state_dict(load("optim", rank))
             self.schedulers[rank].load_state_dict(load("extra_state", rank))
             torch.set_rng_state(load("dense_rollout_rng", rank))
+
+
+@pytest.mark.parametrize(
+    ("arm", "first_pair", "second_pair"),
+    [("JUSTRL_THEN_QUESTA", 1, 2), ("QUESTA_THEN_JUSTRL", 2, 1)],
+)
+@pytest.mark.parametrize("saved_step", [149, 150])
+def test_sequential_checkpoint_restores_teacher_schedule(
+    tmp_path, monkeypatch, arm, first_pair, second_pair, saved_step,
+):
+    monkeypatch.setitem(sys.modules, "ray", SimpleNamespace(get=lambda refs, timeout: refs))
+    config = configuration.default_training_config(
+        "models", arm=arm, student_path="student", dataset="train", prompts=2, responses=1,
+    )
+    config["checkpoint_timeout"] = 3
+    order = ((150, first_pair), (300, second_pair))
+    assert config["pair_schedule"] == order
+    example_path = Path(__file__).resolve().parents[2] / "scripts" / "direct_opd_train.example.json"
+    with pytest.raises(ValueError, match="E1, E2, or E3"):
+        configuration.read_config(example_path, arm=arm)
+
+    cursor = {"batch": saved_step}
+    actor = SimpleNamespace(kl_loss_coef=0.3)
+    trainer = SimpleNamespace(
+        actor_rollout_wg=MockActors(),
+        config=SimpleNamespace(
+            trainer=SimpleNamespace(default_local_dir=tmp_path), actor_rollout_ref=SimpleNamespace(actor=actor)
+        ),
+        train_dataloader=SimpleNamespace(state_dict=lambda: cursor.copy(), load_state_dict=cursor.update),
+    )
+    run = training.DenseTraining(trainer, config, config)
+    resources = {1: None, 2: None}
+    assert run.teacher_pairs_for_step(resources, 1) == (first_pair,)
+    assert run.teacher_pairs_for_step(resources, 300) == (second_pair,)
+    for invalid_step in (0, 301):
+        with pytest.raises(ValueError, match="outside the Teacher schedule"):
+            run.teacher_pairs_for_step(resources, invalid_step)
+    assert not run.checkpoint_at_teacher_switch(149)
+    assert run.checkpoint_at_teacher_switch(150)
+    assert not run.checkpoint_at_teacher_switch(151)
+
+    receipts = tuple((configuration.worker_role(first_pair, side), side) for side in ("pre", "post"))
+    manifest = update.SequenceUpdateManifest(str(saved_step), ("0", "1"), "payload", (first_pair,), receipts)
+    run.coordinator = SimpleNamespace(phase="committed", manifest=manifest)
+    run.committed_step = saved_step
+    run.committed_tokens = 3 * saved_step
+    run.save(saved_step)
+
+    cursor["batch"] = 0
+    actor.kl_loss_coef = 1.0
+    trainer.actor_rollout_wg = MockActors()
+    restored = training.DenseTraining(trainer, config, config)
+    restored.restore()
+    assert restored.committed_step == trainer.global_steps == cursor["batch"] == saved_step
+    assert restored.committed_tokens == 3 * saved_step
+    assert actor.kl_loss_coef == 0.3
+    expected_pair = first_pair if saved_step == 149 else second_pair
+    assert restored.teacher_pairs_for_step(resources, restored.committed_step + 1) == (expected_pair,)
+
+    reversed_config = {**config, "pair_schedule": ((150, second_pair), (300, first_pair))}
+    reversed_run = training.DenseTraining(trainer, reversed_config, reversed_config)
+    reversed_run.stop_workers = lambda: None
+    with pytest.raises(update.RecoveryRequired, match="Configuration"):
+        reversed_run.restore()
 
 
 @pytest.mark.parametrize("precommit_failure", ["missing_teacher", "rank_reject"])

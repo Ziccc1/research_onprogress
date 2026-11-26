@@ -788,6 +788,9 @@ class RayPPOTrainer:
                 )
             else:
                 self.direct_opd_arm_config = read_config(config_path, arm=arm)
+            schedule = self.direct_opd_arm_config.get("pair_schedule")
+            if schedule is not None and self.config.trainer.total_training_steps != schedule[-1][0]:
+                raise ValueError(f"Sequential Direct-OPD requires {schedule[-1][0]} training steps")
             require_dense_rollout(self.config.algorithm.get("rollout_correction"))
             require_baseline_runtime(self.config, formal=True)
             if (
@@ -878,6 +881,8 @@ class RayPPOTrainer:
                 self, registered, (static_config, registered, admission), admission=admission
             )
             print(f"Dense Teacher scoring contract: {registered['contract']}")
+            if schedule is not None:
+                print(f"Dense Teacher schedule (last step, Pair): {schedule}")
             self.direct_opd_student_identity = admission["student_identity"]
             self.direct_opd_model_identities = admission["model_identities"]
             self.direct_opd_training_domain = admission["training_domain_sha256"]
@@ -3395,19 +3400,18 @@ class RayPPOTrainer:
                     max_steps_duration=self.max_steps_duration,
                     redundant_time=self.config.trainer.esi_redundant_time,
                 )
-                # Check if the conditions for saving a checkpoint are met.
-                # The conditions include a mandatory condition (1) and
-                # one of the following optional conditions (2/3/4):
-                # 1. The save frequency is set to a positive value.
-                # 2. It's the last training step.
-                # 3. The current step number is a multiple of the save frequency.
-                # 4. The ESI(Elastic Server Instance)/training plan is close to expiration.
-                if self.config.trainer.save_freq > 0 and (
-                    is_last_step or self.global_steps % self.config.trainer.save_freq == 0 or esi_close_to_expiration
-                    or (self.direct_opd_training is not None and self.direct_opd_training.checkpoint_before_budget_risk(
+                save_dense_checkpoint = self.direct_opd_training is not None and (
+                    self.direct_opd_training.checkpoint_at_teacher_switch(self.global_steps)
+                    or self.direct_opd_training.checkpoint_before_budget_risk(
                         self.direct_opd_arm_config["prompts"] * self.direct_opd_arm_config["responses"]
                         * self.config.data.max_response_length
-                    ))
+                    )
+                )
+                if self.config.trainer.save_freq > 0 and (
+                    is_last_step
+                    or self.global_steps % self.config.trainer.save_freq == 0
+                    or esi_close_to_expiration
+                    or save_dense_checkpoint
                 ):
                     if esi_close_to_expiration:
                         print("Force saving checkpoint: ESI instance expiration approaching.")

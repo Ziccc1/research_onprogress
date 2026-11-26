@@ -16,6 +16,18 @@ bash scripts/Multi-Direct-OPD.sh
 
 评分契约参与 checkpoint 恢复校验。从旧版默认入口切换时，给每个臂设置新的 `EXPERIMENT_NAME`，使用新的 checkpoint 目录。E1–E3 对照应使用同一评分契约。
 
+## 顺序 Teacher 对照
+
+两个方向均从初始 Student 连续训练 300 步。第 150 步使用第一组 Teacher，第 151 步切到第二组。两组模型在启动时加载，每步只评分当步 Pair 的 Pre/Post 两侧。训练配置、评分契约和评测设定与 E1–E3 一致。
+
+~~~bash
+# 配置与已完成 E1–E3 配对的 TRAINING_SEED、数据和验证设置
+TOTAL_TRAINING_STEPS=300 bash scripts/Multi-Direct-OPD.sh JUSTRL_THEN_QUESTA
+TOTAL_TRAINING_STEPS=300 bash scripts/Multi-Direct-OPD.sh QUESTA_THEN_JUSTRL
+~~~
+
+默认目录按实验臂和 seed 分开。若覆盖 EXPERIMENT_NAME 或 CHECKPOINT_DIR，为每个方向分配独立路径。每次运行额外保存 global_step_150，清理 checkpoint 时保留它及 global_step_300。从本臂存档恢复时，依据已提交步数选择下一步 Teacher，并恢复 Actor、Optimizer、Scheduler、KL 系数、RNG 和数据游标。日志中的 training/active_teacher_pair 为当步 Pair，training/effective_student_tokens 为累计有效 Student Token，两段各自的消耗可由第 150 和第 300 步累计数计算。正式比较使用同一独立评测协议下的第 300 步 checkpoint。
+
 ## 登记实验
 
 适用 student-vocabulary-v1 和训练准入 schema 5。八卡训练和正式评测仍待验证。以下命令从 S2D-OPD 根目录执行，使用同一个锁定的 Bash/Python 环境。
