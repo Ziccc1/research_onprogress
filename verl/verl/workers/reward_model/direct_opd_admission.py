@@ -256,10 +256,20 @@ def verify_load_receipts(receipts, expected, world_size):
 
 
 def model_identities(student, pairs):
+    from .direct_opd_config import snapshot_key
+
+    seen = {}
+
+    def identify(section):
+        key = snapshot_key(section)
+        if key not in seen:
+            seen[key] = snapshot_identity(section)
+        return seen[key]
+
     return {
-        "student": snapshot_identity(student),
+        "student": identify(student),
         **{
-            f"pair_{pair}_{side}": snapshot_identity(section[side])
+            f"pair_{pair}_{side}": identify(section[side])
             for pair, section in pairs.items()
             for side in ("pre", "post")
         },

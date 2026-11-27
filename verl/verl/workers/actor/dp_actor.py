@@ -1187,6 +1187,7 @@ class DataParallelPPOActor(BasePPOActor):
         self.actor_module.train()
 
         effective_kl_loss_coef = float(data.meta_info.get("actor_kl_loss_coef", self.config.kl_loss_coef))
+        dense_commit = "dense_update_token" in data.meta_info
         js_token_filter_enabled = bool(self.config.get("js_token_filter_enabled", False))
         js_token_selection_mode = str(self.config.get("js_token_selection_mode", "relative"))
         js_token_selection_aggregation = str(
@@ -1378,6 +1379,7 @@ class DataParallelPPOActor(BasePPOActor):
                     micro_batches = mini_batch.split(self.config.ppo_micro_batch_size_per_gpu)
 
                 self.actor_optimizer.zero_grad()
+                minibatch_policy_loss = 0.0
 
                 for micro_batch in micro_batches:
                     micro_batch = micro_batch.to(get_device_id())
@@ -1524,13 +1526,17 @@ class DataParallelPPOActor(BasePPOActor):
                         loss = policy_loss * loss_scale_factor
                     else:
                         loss = policy_loss * loss_scale_factor
+                    if dense_commit:
+                        minibatch_policy_loss += loss.detach()
                     loss.backward()
 
                     micro_batch_metrics["actor/pg_loss"] = pg_loss.detach().item() * loss_scale_factor
                     append_to_dict(metrics, micro_batch_metrics)
 
-                grad_norm = self._optimizer_step(dense_commit="dense_update_token" in data.meta_info)
+                grad_norm = self._optimizer_step(dense_commit=dense_commit)
                 mini_batch_metrics = {"actor/grad_norm": grad_norm.detach().item()}
+                if dense_commit:
+                    mini_batch_metrics["student/policy_loss"] = minibatch_policy_loss.item()
                 append_to_dict(metrics, mini_batch_metrics)
         self.actor_optimizer.zero_grad()
         return metrics

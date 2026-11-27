@@ -123,15 +123,16 @@ EVALUATION_SPLIT=validation EVALUATION_SEED=REGISTERED_INTEGER \
 
 留出用 EVALUATION_SPLIT=heldout，另设 EVALUATION_FROZEN_CHECKPOINT 和 EVALUATION_FROZEN_CHECKPOINT_SHA256。两条主对比为 E3−E1、E3−E2，共用训练 seed 及 per-prompt 评测日程。缺对照无法完成完整 H4。显著性推断按题聚类。八卡训练和独立评测仍需在实验服务器验证。
 
-## 本地研究指标
+## WandB 监控
 
-合并 PR #1 后的监控修复统一了旧 `critic/*` 日志口径。`critic/score/*` 和 `critic/rewards/*` 先对每条有效回答汇总 Token 与候选维度，再做回答间统计。Advantage/Return 的均值和极值排除 padding，保留有效零值，Advantage 标准差使用总体 SD，单个有效值的 SD 为 0。旧版同名曲线使用过不同口径，比较历史运行时需注明源码版本。`actor/pg_clipfrac` 以有效候选数作分母。
-
-训练入口默认用 console。E1–E3 每个成功提交步在本地日志记录各已启用来源的 `research/pairN/8`、`weighted_reward_state_mean`，E3 同批再记录 Ensemble。#35–37 同时输出 `research/candidate_reward/*` 和 `research/state_reward/*`，各自附有效样本数。输入为原 `q×Δ` 和 Dense mask。Candidate 口径保留有效零，State 口径先对 K 求和，两者都排除 padding。 `timing_s/direct_opd_scoring` 是 Driver 的评分总时长，含计划与 RPC。 `timing_s/direct_opd_rpc/pairN_pre|post` 是各侧各 RPC wall time 的和，含 Worker 与 Driver 收包/校验。
-
-快捷入口的 E3 每 20 个成功更新步从当前训练批的有效状态中等间隔取最多 1,024 个状态。直接使用已经算好的两组原始 Top-16 Shift，记录 `research/periodic/10/mean/state_mean`（余弦）和 `research/periodic/17/total/state_mean`（Student 加权双 Active 同向概率）。#17 同时记录 `positive` 和 `negative`，#22 记录双 Active 的 Student 概率质量。日志保留各口径的有效状态数和 NA 比例，无有效状态时省略均值。该在线诊断使用 `tau=0`、`epsilon=1e-8` 并记录取值。正式机制分析的阈值继续按指标字典登记。
-
-登记训练可独立启用完整周期指标。在配置中将 `metrics_interval` 和 `metrics_max_states` 都设为已登记正整数，并填写已批准的 `tau` 与 `epsilon`。登记配置默认的两个周期参数都为 0。在线样本随当前 Student 变化，#9/#11/#14 的正式定义仍待确认。
+| 指标 | 频率与口径 |
+|---|---|
+| `implicit_reward/<teacher 或 average>/{mean,std,p1,p5,p50,p95,p99}` | 每步。汇总本批所有有效 student state 上对齐的 Top-K log-prob 差，采用未乘 student 概率的隐式 Reward。Std 使用总体标准差。 |
+| `reward_geometry/<teacher_a>__<teacher_b>/*` | 每 10 步。Cosine 和 L1 Cancellation 逐 state 计算后取均值。Centered 在各 teacher 向量内减去该 state 的候选均值。Sign Agreement 的分母为双方都非零的候选。分母为零时跳过相应观测。 |
+| `reward_geometry/across_teachers_variance` | 每 10 步。每个对齐候选在 teacher 维度上的总体方差，再对有效 state 和候选取均值。 |
+| `student/*` | 每步。Entropy 来自 student 全词表前向，KL 是对初始 student 的 sampled-token k3 估计。Policy Loss 记录实际优化目标，Gradient Norm 取裁剪前值，PPO Clip Fraction 沿用现有指标。长度与截断复用 vLLM 的生成 token 数和 `length` 结束原因。 |
+| `efficiency/*` | 每步。Forward Wall Time 含 RPC 和收包，teacher post-RL、teacher pre-RL 和初始 student 分开记录。共享 ref 只计一次。累计 GPU Hours 为训练 step wall time 乘分配 GPU 数并换算成小时，范围为 rollout 到 actor update，累计值随 checkpoint 保存。 |
+| `val/<benchmark>/{avg@32,pass@32}`、`val/samples@32` | 每次验证。用每题实际生成的 32 条结果计算，WandB 表保留逐样本预测与正误等元数据，完整生成文本保存在本地 JSONL。 |
 
 本地离线命令从 S2D-OPD 根目录运行，并使用项目 Python 环境。
 

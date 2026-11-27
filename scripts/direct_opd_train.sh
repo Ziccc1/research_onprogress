@@ -39,6 +39,6 @@ export DIRECT_OPD_TRAINING_CONFIG="$config"
 export JS_TOKEN_FILTER_ENABLED=False TOKEN_SELECTION_SCORE=divergence TOP_K_STRATEGY=only_stu LOG_PROB_TOP_K=16
 export REWARD_WEIGHT_MODE=student_p ADV_ESTIMATOR=token_reward_direct LOSS_AGG_MODE=token-mean
 export REWARD_MODEL_ENABLE=True TEACHER_REF_REWARD_MODEL_ENABLE=False VAL_ONLY=False VAL_BEFORE_TRAIN=False
-export LOGGER=${LOGGER:-"['console']"}
+export LOGGER=${LOGGER:-"['console', 'wandb']"}
 export GPUS_PER_NODE=${GPUS_PER_NODE:-8} NUM_NODES=${NUM_NODES:-1} MANAGE_RAY=${MANAGE_RAY:-False}
 exec bash "$repo/scripts/train_s2d_opd.sh"

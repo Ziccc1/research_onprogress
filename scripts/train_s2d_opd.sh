@@ -143,6 +143,9 @@ fi
 if [ -n "${DIRECT_OPD_TRAINING_ARM:-}" ]; then
   DIRECT_OPD_OVERRIDES+=(+direct_opd_training_arm="${DIRECT_OPD_TRAINING_ARM}")
 fi
+if [ -n "${VAL_AT_END:-}" ]; then
+  DIRECT_OPD_OVERRIDES+=(+trainer.val_at_end="${VAL_AT_END}")
+fi
 if [ "${DIRECT_OPD_EVAL:-False}" = "True" ]; then
   DIRECT_OPD_OVERRIDES+=(+direct_opd_eval=True +direct_opd_eval_split="${EVALUATION_SPLIT:-}"
     +direct_opd_eval_manifest="${EVALUATION_MANIFEST:-}" +direct_opd_eval_manifest_sha256="${EVALUATION_MANIFEST_SHA256:-}"

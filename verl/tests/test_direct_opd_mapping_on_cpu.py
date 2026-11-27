@@ -231,7 +231,7 @@ def test_router_pre_post_share_exact_plan_and_rank_failures_reject():
 
 
 @pytest.mark.parametrize(("arm", "pairs", "expected"), [("E1", (1,), 1.0), ("E2", (2,), 4.0), ("E3", (1, 2), 2.5)])
-def test_arm_shift_ensemble_dense_reward_and_mechanism_diagnostics(arm, pairs, expected):
+def test_arm_shift_ensemble_dense_reward_and_manifest(arm, pairs, expected):
     config = configuration.read_config(root.parents[0] / "scripts/direct_opd_train.example.json", arm=arm)
     assert config["prompts"] == 128 and config["responses"] == 4
     rollout = make_rollout()
@@ -246,15 +246,6 @@ def test_arm_shift_ensemble_dense_reward_and_mechanism_diagnostics(arm, pairs, e
     routes = {(pair, side): SimpleNamespace(revision=f"{pair}-{side}") for pair in pairs for side in ("pre", "post")}
     manifest, shards = training.prepare_update(report, routes, 1, ("0", "1"))
     update.validate_shards(manifest, shards)
-    local_metrics = training.training_research_metrics(report, rollout, reward, tau=0.1, epsilon=1e-8, max_states=1)
-    assert local_metrics["research/valid_candidates"] == 32
-    for pair in pairs:
-        assert local_metrics[f"research/pair{pair}/8"] == pytest.approx({1: 1.0, 2: 4.0}[pair])
-    assert local_metrics["research/state_reward/35"] == pytest.approx(expected)
-    if pairs == (1, 2):
-        assert local_metrics["research/ensemble/weighted_reward_state_mean"] == pytest.approx(expected)
-        assert local_metrics["research/periodic/sampled_states"] == 1
-        assert local_metrics["research/periodic/43/mean/state_mean"] == pytest.approx(2.25)
     with pytest.raises(ValueError, match="original ordered"):
         scoring.prepare_dense_reward(dict(reversed(list(report.items()))), rollout, pairs)
 
