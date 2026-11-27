@@ -12,10 +12,10 @@
 
 JustRL、DeepScaleR 和 DeepMath 共用 DeepSeek-R1-Distill-Qwen-1.5B，每批只评分一次。QuestA 使用自己的 OpenMath-Nemotron-1.5B。可通过 `training/teacher_scoring_checkpoint_count` 核对上表。 [DeepScaleR](https://huggingface.co/agentica-org/DeepScaleR-1.5B-Preview) · [DeepMath](https://huggingface.co/zwhe99/DeepMath-1.5B)
 
-在项目根目录运行。E4/E5 默认训练 600 步，每 50 步评测 AIME24/25，关闭训练前验证。第 600 步评测并保存最终 checkpoint。E3 用同等预算复跑时使用独立的实验目录。
+在项目根目录运行。E4/E5 默认训练 600 步，每 50 步保存并评测 AIME24/25，关闭训练前验证。第 600 步评测并保存最终 checkpoint。E3 用同等预算复跑时使用独立的实验目录。
 
 ```bash
-TOTAL_TRAINING_STEPS=600 TEST_FREQ=50 VAL_AT_END=False \
+TOTAL_TRAINING_STEPS=600 SAVE_FREQ=50 TEST_FREQ=50 VAL_AT_END=False \
   EXPERIMENT_NAME="direct_opd_E3_scale600_seed${TRAINING_SEED:-42}" \
   bash scripts/Multi-Direct-OPD.sh E3
 bash scripts/Multi-Direct-OPD.sh E4

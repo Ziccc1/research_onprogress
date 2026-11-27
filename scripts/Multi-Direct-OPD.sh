@@ -21,6 +21,7 @@ unset DIRECT_OPD_TRAINING_CONFIG
 export ROLLOUT_SEED="${TRAINING_SEED:-42}"
 if [[ "$DIRECT_OPD_TRAINING_ARM" == E4 || "$DIRECT_OPD_TRAINING_ARM" == E5 ]]; then
   export TOTAL_TRAINING_STEPS="${TOTAL_TRAINING_STEPS:-600}"
+  export SAVE_FREQ="${SAVE_FREQ:-50}"
   export TEST_FREQ="${TEST_FREQ:-50}"
   export VAL_AT_END="${VAL_AT_END:-False}"
   default_experiment_name="direct_opd_${DIRECT_OPD_TRAINING_ARM}_scale${TOTAL_TRAINING_STEPS}_seed${ROLLOUT_SEED}"
