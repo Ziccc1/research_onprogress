@@ -2,11 +2,12 @@
 set -euo pipefail
 
 if [ "$#" -gt 1 ]; then
-  printf '%s\n' 'Usage: bash scripts/Multi-Direct-OPD.sh [E1|E2|E3|E4|E5|JUSTRL_THEN_QUESTA|QUESTA_THEN_JUSTRL]' >&2
+  printf '%s\n' 'Usage: bash scripts/Multi-Direct-OPD.sh [E1|E2|E3|E4|E5|JUSTRL_DEEPSCALER|DEEPSCALER_DEEPMATH|JUSTRL_THEN_QUESTA|QUESTA_THEN_JUSTRL]' >&2
   exit 2
 fi
 case "${1:-E3}" in
-  E1|E2|E3|E4|E5|JUSTRL_THEN_QUESTA|QUESTA_THEN_JUSTRL) export DIRECT_OPD_TRAINING_ARM="${1:-E3}" ;;
+  E1|E2|E3|E4|E5|JUSTRL_DEEPSCALER|DEEPSCALER_DEEPMATH|JUSTRL_THEN_QUESTA|QUESTA_THEN_JUSTRL)
+    export DIRECT_OPD_TRAINING_ARM="${1:-E3}" ;;
   *) printf '%s\n' "Unknown Direct-OPD training arm: $1" >&2; exit 2 ;;
 esac
 
@@ -19,10 +20,8 @@ export DIRECT_OPD_DEFAULT_MODEL_ROOT="$MODEL_ROOT"
 unset DIRECT_OPD_TRAINING_CONFIG
 
 export ROLLOUT_SEED="${TRAINING_SEED:-42}"
+export TOTAL_TRAINING_STEPS="${TOTAL_TRAINING_STEPS:-300}"
 if [[ "$DIRECT_OPD_TRAINING_ARM" == E4 || "$DIRECT_OPD_TRAINING_ARM" == E5 ]]; then
-  export TOTAL_TRAINING_STEPS="${TOTAL_TRAINING_STEPS:-600}"
-  export SAVE_FREQ="${SAVE_FREQ:-50}"
-  export TEST_FREQ="${TEST_FREQ:-50}"
   export VAL_AT_END="${VAL_AT_END:-False}"
   default_experiment_name="direct_opd_${DIRECT_OPD_TRAINING_ARM}_scale${TOTAL_TRAINING_STEPS}_seed${ROLLOUT_SEED}"
 else

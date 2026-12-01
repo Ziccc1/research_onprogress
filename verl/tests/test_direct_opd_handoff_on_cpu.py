@@ -21,6 +21,7 @@ import pickle
 import random
 import sys
 from dataclasses import replace
+from itertools import combinations
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
@@ -249,6 +250,8 @@ def test_sequence_rpc_sends_compact_shards_without_changing_request():
         ("E3", 20, (1, 2)),
         ("E4", 50, (1, 2, 3)),
         ("E5", 50, (1, 2, 3, 4)),
+        ("JUSTRL_DEEPSCALER", 300, (1, 3)),
+        ("DEEPSCALER_DEEPMATH", 300, (3, 4)),
         ("JUSTRL_THEN_QUESTA", 150, (1,)),
         ("JUSTRL_THEN_QUESTA", 151, (2,)),
         ("QUESTA_THEN_JUSTRL", 150, (2,)),
@@ -294,8 +297,9 @@ def test_sequence_training_matches_prefix_oracle_and_shards_by_response(
                 assert teacher.calls[0][0] == ([[31, 32, 151667]] if rank == 0 else [[33, 34, 35]])
                 expected = torch.tensor([item.scores for item in oracle if item.batch == rank])
                 valid = rollout.response_mask[rank:rank + 1]
-                # The two FP32 normalizations use different reductions over 151,936 logits.
-                torch.testing.assert_close(scores[valid], expected, atol=1e-4, rtol=0)
+                # The scalar FP32 log_softmax can differ by more than 1e-4 on ARM.
+                # Check the sequence scorer against an FP64 reference below.
+                torch.testing.assert_close(scores[valid], expected, atol=2e-4, rtol=0)
                 model_input = {key: shard[key] for key in ("input_ids", "attention_mask", "position_ids")}
                 logits = teacher(**model_input, use_cache=False).logits[0, shard["predictors"][valid]].double()
                 precise = logits.log_softmax(-1).gather(-1, shard["candidate_ids"][valid])
@@ -312,12 +316,13 @@ def test_sequence_training_matches_prefix_oracle_and_shards_by_response(
     monkeypatch.setitem(sys.modules, "ray", SimpleNamespace(
         wait=lambda refs, **kwargs: (refs[-1:], refs[:-1]), get=lambda ref, **kwargs: replies[ref],
     ))
+    shared_pre_pair = next((pair for pair in resources if pair != 2), None)
     groups, scores = {}, {}
     for pair in resources:
         for side in ("pre", "post"):
-            if pair > 2 and side == "pre":
-                assert config["pairs"][str(pair)][side] == config["pairs"]["1"][side]
-                scores[pair, side] = scores[1, side]
+            if side == "pre" and pair not in (2, shared_pre_pair):
+                assert config["pairs"][str(pair)][side] == config["pairs"][str(shared_pre_pair)][side]
+                scores[pair, side] = scores[shared_pre_pair, side]
             else:
                 groups[configuration.worker_role(pair, side)], scores[pair, side] = fake_route(pair, side)
     trainer = SimpleNamespace(actor_rollout_wg=SimpleNamespace(world_size=2),
@@ -334,7 +339,8 @@ def test_sequence_training_matches_prefix_oracle_and_shards_by_response(
     rpc_calls.clear()
     result = runtime.score(batch, resources, groups, step)
     expected_routes = [
-        (pair, side) for pair in expected_pairs for side in ("pre", "post") if pair <= 2 or side == "post"
+        (pair, side) for pair in expected_pairs for side in ("pre", "post")
+        if side == "post" or pair in (2, shared_pre_pair)
     ]
     assert rpc_calls == expected_routes
     assert runtime.diagnostics["training/teacher_count"] == len(expected_pairs)
@@ -356,11 +362,17 @@ def test_sequence_training_matches_prefix_oracle_and_shards_by_response(
     for name, value in result.items():
         assert torch.equal(value, unpacked[name])
     monitored = {key for key in runtime.diagnostics if key.startswith("reward_geometry/")}
+    teacher_names = {1: "justrl_deepseek", 2: "questa_nemotron", 3: "deepscaler", 4: "deepmath"}
     if monitor_step:
         assert "reward_geometry/across_teachers_variance" in monitored
-        assert "reward_geometry/justrl_deepseek__questa_nemotron/raw_cosine_similarity" in monitored
-        assert "reward_geometry/justrl_deepseek__questa_nemotron/centered_cancellation_ratio" in monitored
-        assert len([key for key in monitored if key.endswith("/sign_agreement_ratio")]) == math.comb(len(expected_pairs), 2)
+        for left, right in combinations(expected_pairs, 2):
+            stem = f"reward_geometry/{teacher_names[left]}__{teacher_names[right]}"
+            assert f"{stem}/raw_cosine_similarity" in monitored
+            assert f"{stem}/centered_cosine_similarity" in monitored
+            assert f"{stem}/centered_cancellation_ratio" in monitored
+            assert f"{stem}/sign_agreement_ratio" in monitored
+        sign_keys = [key for key in monitored if key.endswith("/sign_agreement_ratio")]
+        assert len(sign_keys) == math.comb(len(expected_pairs), 2)
     else:
         assert not monitored
     shifts = [torch.tensor([row.scores for row in scores[pair, "post"]])
@@ -374,14 +386,14 @@ def test_sequence_training_matches_prefix_oracle_and_shards_by_response(
     manifest, receipts = runtime.preparation
     assert isinstance(manifest, update.SequenceUpdateManifest)
     assert manifest.pairs == expected_pairs
-    if arm in {"E4", "E5"}:
-        assert "implicit_reward/deepscaler/p50" in runtime.diagnostics
-        assert ("implicit_reward/deepmath/p50" in runtime.diagnostics) == (arm == "E5")
+    assert {key for key in runtime.diagnostics if key.startswith("implicit_reward/") and key.endswith("/p50")} == {
+        f"implicit_reward/{name}/p50" for name in ("average", *(teacher_names[pair] for pair in expected_pairs))
+    }
+    if shared_pre_pair in expected_pairs:
         receipts_by_role = dict(receipts)
-        assert receipts_by_role["direct_opd_pair_3_pre"] == receipts_by_role["direct_opd_pair_1_pre"]
-        if arm == "E5":
-            assert receipts_by_role["direct_opd_pair_4_pre"] == receipts_by_role["direct_opd_pair_1_pre"]
-        assert receipts_by_role["direct_opd_pair_2_pre"] != receipts_by_role["direct_opd_pair_1_pre"]
+        shared = receipts_by_role[configuration.worker_role(shared_pre_pair, "pre")]
+        for pair in expected_pairs:
+            assert (receipts_by_role[configuration.worker_role(pair, "pre")] == shared) == (pair != 2)
     update.validate_shards(manifest, receipts)
     with pytest.raises(update.UpdateRejected, match="Missing"):
         update.validate_shards(manifest, receipts[:-1])

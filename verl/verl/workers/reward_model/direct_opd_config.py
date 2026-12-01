@@ -21,7 +21,12 @@ from pathlib import Path
 from .direct_opd_mapping import CONTRACT
 
 TRAINING_PAIRS = {"E1": ("1",), "E2": ("2",), "E3": ("1", "2")}
-SCALING_PAIRS = {"E4": ("1", "2", "3"), "E5": ("1", "2", "3", "4")}
+DEFAULT_TRAINING_PAIRS = TRAINING_PAIRS | {
+    "E4": ("1", "2", "3"),
+    "E5": ("1", "2", "3", "4"),
+    "JUSTRL_DEEPSCALER": ("1", "3"),
+    "DEEPSCALER_DEEPMATH": ("3", "4"),
+}
 SEQUENTIAL_PAIR_ORDERS = {"JUSTRL_THEN_QUESTA": (1, 2), "QUESTA_THEN_JUSTRL": (2, 1)}
 S2D_DIRECT_IDS = "s2d-direct-ids-v1"
 
@@ -53,7 +58,7 @@ def teacher_score_routes(config):
 def default_training_config(model_root, *, arm, student_path, dataset, prompts, responses):
     """Use the default snapshots without reading an experiment manifest."""
     order = SEQUENTIAL_PAIR_ORDERS.get(arm)
-    pair_ids = (TRAINING_PAIRS | SCALING_PAIRS).get(arm) if order is None else TRAINING_PAIRS["E3"]
+    pair_ids = DEFAULT_TRAINING_PAIRS.get(arm) if order is None else TRAINING_PAIRS["E3"]
     if pair_ids is None:
         raise ValueError(f"Unknown default Direct-OPD training arm: {arm}")
     root = Path(model_root)
