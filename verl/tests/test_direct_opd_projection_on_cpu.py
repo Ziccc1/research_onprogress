@@ -199,3 +199,44 @@ def test_8k_teacher_budget_includes_prompt():
     )
     assert runtime["max_input_tokens"] == 9216
     assert runtime["teacher_forward_token_budget"] == 18432
+
+
+def test_legacy_bf16_opd_objective_and_gradient():
+    torch.manual_seed(74)
+    hidden = (torch.randn(12, 24) / 5).requires_grad_()
+    weight = (torch.randn(512, 24) / 4).requires_grad_()
+    targets = torch.randint(0, len(weight), (len(hidden),))
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        logits = F.linear(hidden, weight)
+        ids = logits.topk(16).indices
+        old_normalizer = logits.logsumexp(dim=-1, keepdim=True)
+        old_candidates = logits.gather(-1, ids) - old_normalizer
+        old_target = (logits.gather(-1, targets[:, None]) - old_normalizer).squeeze(-1)
+        new = head.chunked_projection(hidden, weight, None, targets, ids, top_k=16, chunk_rows=4)
+    teacher_shift = torch.randn_like(new.candidate_log_probs) / 10
+    old_advantage = old_candidates.detach().float().softmax(-1) * teacher_shift
+    new_advantage = new.candidate_log_probs.detach().softmax(-1) * teacher_shift
+    reference = old_target.detach().float() + torch.linspace(-0.1, 0.1, len(targets))
+    old_policy = old_candidates.detach().float() + 0.01
+
+    def loss(candidate_log_prob, target_log_prob, advantage):
+        ratio = (candidate_log_prob.float() - old_policy).exp()
+        kl = reference - target_log_prob.float()
+        return -(ratio * advantage).mean() + (kl.expm1() - kl).mean()
+
+    for old, updated, tolerance in (
+        (old_candidates.float(), new.candidate_log_probs, 0.06),
+        (old_target.float(), new.log_probs, 0.06),
+        (old_advantage, new_advantage, 0.001),
+    ):
+        difference = (old - updated).abs().max().item()
+        print(f"legacy BF16 max_abs={difference:.8g}")
+        assert difference < tolerance
+    prior = torch.autograd.grad(loss(old_candidates, old_target, old_advantage), (hidden, weight))
+    actual = torch.autograd.grad(loss(new.candidate_log_probs, new.log_probs, new_advantage), (hidden, weight))
+    for old, updated in zip(prior, actual, strict=True):
+        difference = (old - updated).abs().max().item()
+        cosine = F.cosine_similarity(old.flatten(), updated.flatten(), dim=0, eps=1e-12).item()
+        print(f"legacy BF16 grad max_abs={difference:.8g}, cos={cosine:.8f}")
+        assert difference < 0.003
+        assert cosine > 0.95

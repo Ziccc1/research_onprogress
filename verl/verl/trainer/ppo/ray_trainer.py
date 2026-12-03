@@ -54,7 +54,14 @@ from verl.trainer.ppo.metric_utils import (
 )
 from verl.trainer.ppo.reward import compute_reward, compute_reward_async
 from verl.trainer.ppo.teachability import build_teachability_selection
-from verl.trainer.ppo.utils import Role, WorkerType, need_critic, need_reference_policy, need_reward_model
+from verl.trainer.ppo.utils import (
+    Role,
+    WorkerType,
+    need_critic,
+    need_reference_policy,
+    need_reward_model,
+    need_validation,
+)
 from verl.utils.checkpoint.checkpoint_manager import (
     find_latest_ckpt_path,
     should_save_ckpt_esi,
@@ -935,6 +942,7 @@ class RayPPOTrainer:
         from verl.trainer.main_ppo import create_rl_dataset, create_rl_sampler
 
         val_only = self.config.trainer.get("val_only", False)
+        validate = need_validation(self.config)
         if not val_only and train_dataset is None:
             train_dataset = create_rl_dataset(
                 self.config.data.train_files,
@@ -943,7 +951,7 @@ class RayPPOTrainer:
                 self.processor,
                 max_samples=self.config.data.get("train_max_samples", -1),
             )
-        if val_dataset is None:
+        if validate and val_dataset is None:
             val_dataset = create_rl_dataset(
                 self.config.data.val_files,
                 self.config.data,
@@ -974,18 +982,20 @@ class RayPPOTrainer:
                 sampler=train_sampler,
             )
 
-        val_batch_size = self.config.data.val_batch_size
-        if val_batch_size is None:
-            val_batch_size = len(self.val_dataset)
-        self.val_dataloader = StatefulDataLoader(
-            dataset=self.val_dataset,
-            batch_size=val_batch_size,
-            num_workers=num_workers,
-            shuffle=self.config.data.get("validation_shuffle", True),
-            drop_last=False,
-            collate_fn=collate_fn,
-        )
-        assert len(self.val_dataloader) >= 1, "Validation dataloader is empty!"
+        self.val_dataloader = None
+        if validate:
+            val_batch_size = self.config.data.val_batch_size
+            if val_batch_size is None:
+                val_batch_size = len(self.val_dataset)
+            self.val_dataloader = StatefulDataLoader(
+                dataset=self.val_dataset,
+                batch_size=val_batch_size,
+                num_workers=num_workers,
+                shuffle=self.config.data.get("validation_shuffle", True),
+                drop_last=False,
+                collate_fn=collate_fn,
+            )
+            assert len(self.val_dataloader) >= 1, "Validation dataloader is empty!"
         if val_only:
             self.total_training_steps = 0
             return
@@ -1934,6 +1944,9 @@ class RayPPOTrainer:
 
                         timing_raw.update(gen_batch_output.meta_info.pop("timing"))
                         metrics.update(reduce_metrics(gen_batch_output.meta_info.pop("metrics", {})))
+                        finish_reasons = gen_batch_output.non_tensor_batch.get("generation_finish_reason")
+                        if finish_reasons is not None and len(finish_reasons):
+                            metrics["response_length/finish_length_ratio"] = float(np.mean(finish_reasons == "length"))
 
                     if self.config.algorithm.adv_estimator == AdvantageEstimator.REMAX:
                         if self.reward_fn is None:
@@ -3497,7 +3510,7 @@ class RayPPOTrainer:
                 if self.config.actor_rollout_ref.get("opd_perf_metrics", False):
                     perf = {
                         key: float(value) for key, value in metrics.items()
-                        if key.startswith(("timing_s/", "memory/", "perf/wall_", "response_length/"))
+                        if key.startswith(("timing_s/", "memory/", "perf/wall_", "perf/total_num_tokens", "response_length/"))
                     }
                     print("OPD_PERF " + json.dumps({"step": self.global_steps, **perf}, sort_keys=True))
                 logger.log(data=metrics, step=self.global_steps)

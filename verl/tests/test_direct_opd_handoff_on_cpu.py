@@ -944,7 +944,8 @@ def test_rank_payload_hash_binds_candidate_order_mask_and_reward():
         assert update.dense_payload_digest(changed) != original
 
 
-def test_validation_only_loader_skips_training_data():
+@pytest.mark.parametrize("val_only", [False, True])
+def test_training_only_and_validation_only_load_just_their_data(val_only):
     path = Path(__file__).resolve().parents[1] / "verl" / "trainer" / "ppo" / "ray_trainer.py"
     tree = ast.parse(path.read_text(encoding="utf-8"))
     trainer = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "RayPPOTrainer")
@@ -952,33 +953,40 @@ def test_validation_only_loader_skips_training_data():
         node for node in trainer.body if isinstance(node, ast.FunctionDef) and node.name == "_create_dataloader"
     )
     function.body = [node for node in function.body if not isinstance(node, ast.ImportFrom)]
+    utils_tree = ast.parse(path.with_name("utils.py").read_text(encoding="utf-8"))
+    need_validation = next(
+        node for node in utils_tree.body if isinstance(node, ast.FunctionDef) and node.name == "need_validation"
+    )
     created = []
+    expected_file = "evaluation.parquet" if val_only else "training.parquet"
 
     def create_rl_dataset(files, *_args, **kwargs):
         created.append(files)
-        assert files == ["evaluation.parquet"]
-        assert kwargs["is_train"] is False
+        assert files == [expected_file]
+        assert kwargs.get("is_train", True) is not val_only
         return [1]
 
     namespace = {
         "Optional": __import__("typing").Optional,
         "Sampler": object,
+        "DictConfig": object,
+        "create_rl_sampler": lambda *_: None,
         "create_rl_dataset": create_rl_dataset,
         "StatefulDataLoader": lambda dataset, **_kwargs: dataset,
     }
-    exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), "exec"), namespace)
+    exec(compile(ast.Module(body=[need_validation, function], type_ignores=[]), str(path), "exec"), namespace)
 
     class Config(dict):
         __getattr__ = dict.__getitem__
 
     instance = SimpleNamespace(
         config=SimpleNamespace(
-            trainer=Config(val_only=True, total_epochs=1, total_training_steps=1),
+            trainer=Config(val_only=val_only, val_before_train=False, test_freq=0, total_epochs=1, total_training_steps=1),
             actor_rollout_ref=SimpleNamespace(actor={}, critic={}),
             critic=Config(),
             data=Config(
-                train_files=["missing.parquet"],
-                val_files=["evaluation.parquet"],
+                train_files=["training.parquet" if not val_only else "missing.parquet"],
+                val_files=["evaluation.parquet" if val_only else "missing.parquet"],
                 val_batch_size=None,
                 train_batch_size=1,
                 dataloader_num_workers=0,
@@ -989,8 +997,10 @@ def test_validation_only_loader_skips_training_data():
         processor=None,
     )
     namespace["_create_dataloader"](instance, None, None, object(), None)
-    assert created == [["evaluation.parquet"]] and instance.train_dataloader is None
-    assert instance.total_training_steps == 0
+    assert created == [[expected_file]]
+    assert (instance.train_dataloader is None) is val_only
+    assert (instance.val_dataloader is not None) is val_only
+    assert instance.total_training_steps == (0 if val_only else 1)
 
 
 @pytest.mark.parametrize(

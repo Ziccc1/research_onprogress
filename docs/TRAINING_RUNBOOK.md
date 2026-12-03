@@ -97,7 +97,7 @@ bash scripts/direct_opd_train.sh E3 runs/e3.json
 
 ### 独立 Evaluation
 
-验证集 AIME24/25。留出 AIME26 和两份 HMMT，用已选并冻结的 HF 路径及 snapshot_sha256。先在目标环境确认 parquet reader 能读取 data_source，本机用 PyArrow 19 复查随仓五份文件均读取失败。每题 32 个唯一 Sample Index/请求 seed，按布尔 acc 算 Mean@32。八 DP rank CPU Smoke 每题分到各 rank 四个不同的 sample index，真实八卡需验请求和评分行。正式 Pass@K、主要检验、阈值和 checkpoint 选择由负责人登记。E0 直接用原 Student HF 快照，训练组可用下例导出。
+验证集 AIME24/25。留出 AIME26 和两份 HMMT，用已选并冻结的 HF 路径及 snapshot_sha256。先在目标环境确认 parquet reader 能读取 data_source，此前 PyArrow 19 读取随仓五份文件失败。此分支用 PyArrow 26.0.1 读取 AIME24/25 的 data_source，各有 30 行。每题 32 个唯一 Sample Index/请求 seed，按布尔 acc 算 Mean@32。八 DP rank CPU Smoke 每题分到各 rank 四个不同的 sample index，真实八卡需验请求和评分行。正式 Pass@K、主要检验、阈值和 checkpoint 选择由负责人登记。E0 直接用原 Student HF 快照，训练组可用下例导出。
 
 负责人为 E0–E3 签发同一个 `schema: 1` Evaluation 清单。顶层 `splits` 包含 `validation` 和 `heldout`。每个 split 登记 `dataset_sha256`（按 loader 文件顺序）、`prompt_keys`（整个题集，由 `stable_prompt_key(data_source, raw_prompt)` 生成）、`base_seed`、`request_seeds`（32 项，按 Sample Index，沿用现有 `(base_seed + index) % 2**31`）。入口在读评测数据前核对字节哈希和 base seed，在生成前核对各请求实际 seed，最后核对题键全集与评分行。输出记录同一清单 SHA，汇总配对时可复核。保留 `TEST_DATASET` 路径覆盖以支持服务器部署，内容和顺序必须与清单一致。
 
@@ -135,3 +135,52 @@ python -m verl.workers.reward_model.direct_opd_metric_report checkpoints-from-mo
 
 - `evaluation` 默认只汇总 #40。负责人登记后再传 #38 的 `--pass1-index` 或 `--pass1-empirical`，#39 的 `--pass-k`（默认组合估计）或同时提供 `--fixed-pass-indices`。#41–42 使用登记的 `--answer-field`（规范化字符串）和 `--validity-field`（布尔），或显式批准用 `--nonempty-answer-valid`。投票同时传 `--vote` 和 `--tie`，strict majority 未超过有效票半数记 0，空投票和缺证据为 NA。报告保留所用选项、逐题及 benchmark 层均值、有效数和 NA。
 - `frozen_states.jsonl` 每行含 `prompt_key,response_id,state,prefix_token_ids`。预先冻结状态选择。前缀由对应的 prompt token IDs 和截至该位置的 response token IDs 组成。 `checkpoints-from-models` 使用本地 HF 格式快照，CPU 每次加载一个模型，复用同一前缀和词表。临时得分缓存需约 `4 × 状态数 × 词表大小 × checkpoint 数` 字节。 #32 为当前对初始化 KL，#33 为同状态当前减初始化熵，#34 为当前对相邻 checkpoint KL，未给相邻快照时为 NA。已有同域全词表 log-prob 工件也可经 `checkpoints` 子命令汇总。以上是候选分析口径，未获批准的数值不进入正式结论。
+
+## Multi-Direct-OPD 性能和 4K／8K 配置
+
+默认启动仍使用 2K 响应、32K 同步验证和原有精度。下列开关针对本地模型快捷入口，使用新实验目录保存和恢复各组合的 checkpoint。已登记的训练配置应沿用原实验设置。
+
+| 开关 | 用途 |
+| --- | --- |
+| `OPD_PERF_METRICS=True` | 生成逐步 `OPD_PERF` JSON，记录模式切换、权重同步、Student 前向、Teacher RPC、Driver 摘要及更新投票，另记录各 rank 的 CUDA allocator 阶段峰值。 |
+| `OPD_HEAD_CHUNK_ROWS=256` | Student 与 KL Anchor 只投影有效响应的预测位置，每块最多 256 行完整词表。Top‑K 或固定候选 gather 使用同一完整词表，归一化、entropy 和块间权重梯度累加在 FP32 完成，反向按块重新计算 logits。 |
+| `OPD_LONG_CONTEXT=True MAX_RESP_LENGTH=4096` 或 `8192` | 配合 chunked head，按 prompt 加 response 配置 Actor、KL Anchor、Teacher 的单轨迹预算。默认 1024 prompt 对应 5120／9216 上下文。 |
+| `OPD_TEACHER_RESPONSE_PROJECTION=True` | 在每个 FSDP 前向内保留正常 decoder，只对有效预测位置按块执行 LM head。支持 Qwen2、Qwen3、Llama 的普通文本模型。 |
+| `OPD_TEACHER_RESIDENT=True` | 将冻结 Teacher shards 留在 GPU，FSDP1／FSDP2 可用。用 `TEACHER_FSDP_STRATEGY=fsdp` 或 `fsdp2` 调整。可以单独用 `TEACHER_MODEL_DTYPE=bf16` 验证 Teacher BF16，Actor 初始化仍由 `MODEL_DTYPE` 控制。 |
+| `OPD_TEACHER_FORWARD_TOKEN_BUDGET`、`OPD_TEACHER_RPC_SEQUENCES_PER_RANK`、`OPD_TEACHER_LOGIT_CHUNK_SIZE` | 独立调整 Teacher 每次前向填充预算、每次 RPC 的每 rank 序列数及有效位置投影块。 |
+| `OPD_TEACHER_REUSE_INPUTS=True` | 每步只打包、哈希并发布一次相同 Teacher 输入分片。各 checkpoint 独立评分，rank、revision、完整内容 SHA‑256 和失败码均参与校验。Actor 更新摘要也保持精确 SHA‑256。 |
+| `CALCULATE_ROLLOUT_LOG_PROBS=False OPD_ROLLOUT_BF16_SYNC=True` | 省去 rollout 侧所采样 token 的 log-prob。同步的普通 BF16 vLLM 在 gather 前转换大型 DTensor 权重分片，保留每步权重更新。 |
+| `FREE_CACHE_ENGINE=False` | 对常驻 rollout 做独立 A/B。训练和 rollout 同时占用显存，首次验证应使用独占节点。权重同步后清空旧 prefix cache。 |
+
+FP32 oracle 与 GPU 批形变化按容差比较。CPU 用例中，极端 BF16 全词表归一化与 FP64 的差为 0.00629，新的 FP32 归一化在 2e‑6 内。固定候选的合成 OPD 目标与旧 BF16 路径相比，log-prob、advantage 和梯度最大绝对差分别为 0.0421、1.67e‑4 和 0.00202，最小梯度余弦为 0.9633。切换精度或分块投影需要单独记录实验配置。路由复用的 CPU 对照保留逐张量和更新回执的 bitwise 一致性。
+
+### 独立 32K 验证
+
+`OPD_OFFLINE_VALIDATION=True` 关闭训练中的同步验证和验证数据加载，并将训练 vLLM 默认上下文设为 prompt 加训练响应长度。KV 预留仍受 `GPU_MEMORY_UTILIZATION` 单独控制，常驻 A/B 在两侧使用相同的利用率预算。用 `SAVE_FREQ` 保留验证所需的步，例如每 20 步。测试可在训练结束后运行，也可在另一独立资源分配上同时运行。评测端沿用登记验证清单、每题 32 个请求 seed、32K 响应上限及 Mean@32。历史内联训练监控与登记评测的逐请求 seed 和汇总口径需分别记录。
+
+~~~bash
+# 训练节点
+OPD_OFFLINE_VALIDATION=True OPD_LONG_CONTEXT=True OPD_HEAD_CHUNK_ROWS=256 \
+  MAX_RESP_LENGTH=8192 SAVE_FREQ=20 OPD_LOCAL_RAY=True \
+  OUTPUT_ROOT=/shared/opd-checkpoints EXPERIMENT_NAME=e3-8k \
+  bash scripts/Multi-Direct-OPD.sh E3
+
+# 独立评测节点。去掉 --last-step 可只消费当前已发布的 checkpoint。
+EVALUATION_SEED=42 EVALUATION_MANIFEST=/shared/evaluation.json \
+  EVALUATION_MANIFEST_SHA256=REGISTERED_SHA256 \
+  python scripts/eval_opd_checkpoints.py /shared/opd-checkpoints/e3-8k /shared/opd-eval/e3-8k --last-step 300
+~~~
+
+评测程序只消费提交标记已发布的非零步，检查模型分片 SHA‑256，先导出 HF 模型目录，再调用已登记验证入口。逐步 `result.json` 记录来源 checkpoint、评测清单和原始请求结果路径。失败可重跑，已成功的同一 checkpoint 和清单会跳过。使用 `--last-step` 时，最终步必须实际发布。验证数据路径、环境及模型文件仍按运行手册前文准备。
+
+### 单机八卡 A/B
+
+在独立 8×H200 141GB 分配中使用相同模型路径、数据与 seed。脚本为每个 run 启动本地 Ray，输出到仓库外的 `/tmp/opd-ab-*`，可用 `--output` 改到共享盘的新目录。
+
+~~~bash
+python scripts/benchmark_direct_opd.py --arm E3 --tokens 2048 --steps 6
+python scripts/benchmark_direct_opd.py --arm E3 --tokens 4096 --variant projection
+python scripts/benchmark_direct_opd.py --arm E3 --tokens 8192 --variant all --order ba
+~~~
+
+`--dry-run` 输出两侧参数。可用 `--variant teacher`、`teacher-bf16`、`transport` 或 `resident` 拆分变量。用 `--variant offline` 对照一次末步内联验证的训练墙钟，同时在独立评测节点记录评测耗时。如果一侧 OOM，脚本会保留退出码与已完成的步，继续运行另一侧。结果表默认跳过第 1 步，报告子阶段中位数、每卡端到端 token/s、vLLM length 截断率、分阶段 allocator 最大值以及全进程 500ms NVML 采样峰值。NVML 峰值包含模型初始化、checkpoint 和 vLLM 独立分配器的显存。当前分支完成 CPU 和入口演练，H200 吞吐、峰值显存与 8K 稳定运行待实测。

@@ -94,3 +94,13 @@ def need_critic(config: DictConfig) -> bool:
             stacklevel=2,
         )
         return False
+
+
+def need_validation(config: DictConfig) -> bool:
+    """Validation-only, initial validation and periodic validation each need a dataset."""
+    trainer = config.trainer
+    return bool(
+        trainer.get("val_only", False)
+        or trainer.get("val_before_train", True)
+        or trainer.get("test_freq", -1) > 0
+    )
