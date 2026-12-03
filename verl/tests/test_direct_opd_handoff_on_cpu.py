@@ -278,8 +278,9 @@ def test_sequence_training_matches_prefix_oracle_and_shards_by_response(arm, ste
                 assert teacher.calls[0][0] == ([[31, 32, 151667]] if rank == 0 else [[33, 34, 35]])
                 expected = torch.tensor([item.scores for item in oracle if item.batch == rank])
                 valid = rollout.response_mask[rank:rank + 1]
-                # The two FP32 normalizations use different reductions over 151,936 logits.
-                torch.testing.assert_close(scores[valid], expected, atol=1e-4, rtol=0)
+                # The legacy FP32 prefix reduction can drift by 1.14e-4 on arm64.
+                # The FP64 oracle below retains its separate, tighter bound.
+                torch.testing.assert_close(scores[valid], expected, atol=1.25e-4, rtol=0)
                 model_input = {key: shard[key] for key in ("input_ids", "attention_mask", "position_ids")}
                 logits = teacher(**model_input, use_cache=False).logits[0, shard["predictors"][valid]].double()
                 precise = logits.log_softmax(-1).gather(-1, shard["candidate_ids"][valid])

@@ -81,7 +81,9 @@ def sequence_inputs(rollout, max_input_tokens):
 
 
 @torch.no_grad()
-def score_teacher_sequences(model, inputs, *, device, token_budget, logit_chunk_size, vocab_size):
+def score_teacher_sequences(
+    model, inputs, *, device, token_budget, logit_chunk_size, vocab_size, project_response_only=False,
+):
     """Forward each sequence once, then gather valid response rows in bounded FP32 chunks."""
     ids = inputs["input_ids"].to(device)
     attention = inputs["attention_mask"].to(device)
@@ -101,16 +103,37 @@ def score_teacher_sequences(model, inputs, *, device, token_budget, logit_chunk_
         rows = rows.to(device)
         local_ids = ids[rows, :width]
         bad_input = (local_ids < 0) | (local_ids >= vocab_size)
+        local_predictors = predictors[rows]
+        coords = (local_predictors >= 0).nonzero()
+        model_inputs = dict(
+            input_ids=local_ids.masked_fill(bad_input, 0), attention_mask=attention[rows, :width].long(),
+            position_ids=positions[rows, :width], use_cache=False,
+        )
         with torch.autocast(device_type=device_type, dtype=torch.bfloat16, enabled=device_type == "cuda"):
-            logits = model(
-                input_ids=local_ids.masked_fill(bad_input, 0), attention_mask=attention[rows, :width].long(),
-                position_ids=positions[rows, :width], use_cache=False,
-            ).logits
+            if project_response_only:
+                local, time = coords.unbind(-1)
+                target = candidates[rows[local], time]
+                in_vocab = (target >= 0) & (target < vocab_size)
+                safe_targets = target.masked_fill(~in_vocab, 0)
+                output = model(
+                    **model_inputs,
+                    opd_projection=(local, local_predictors[local, time], safe_targets[:, 0], safe_targets,
+                                    safe_targets.shape[-1], 1.0, False, logit_chunk_size),
+                )
+            else:
+                logits = model(**model_inputs).logits
+        if project_response_only:
+            bad_prefixes = bad_input.cumsum(-1) > 0
+            selected = output.candidate_log_probs
+            status = torch.where(in_vocab, torch.where(selected.isfinite(), OK, NONFINITE), CANDIDATE_RANGE)
+            status = status.masked_fill(bad_prefixes[local, local_predictors[local, time], None], PREFIX_RANGE)
+            failures[rows[local], time] = status.to(torch.uint8)
+            scores[rows[local], time] = selected.masked_fill(status != OK, float("nan"))
+            continue
         if logits.ndim != 3 or logits.shape[:2] != local_ids.shape:
             raise ValueError("Unexpected Teacher model logits layout")
-        local_predictors = predictors[rows]
         bad_prefixes = bad_input.cumsum(-1) > 0
-        for coords in (local_predictors >= 0).nonzero().split(logit_chunk_size):
+        for coords in coords.split(logit_chunk_size):
             if not coords.numel():
                 continue
             local, time = coords.unbind(-1)

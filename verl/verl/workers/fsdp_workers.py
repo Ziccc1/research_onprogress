@@ -474,6 +474,17 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 fused_kernels_backend=fused_kernels_backend,
             )
 
+            if self.config.get("opd_head_chunk_rows", 0):
+                from verl.models.transformers.direct_opd import install_response_projection
+
+                if (
+                    direct_opd_student is None or not use_remove_padding or use_fused_kernels or use_liger
+                    or self._is_lora or trust_remote_code or self.ulysses_sequence_parallel_size != 1
+                    or fsdp_config.get("wrap_policy", {}).get("min_num_params", 0)
+                ):
+                    raise ValueError("Direct-OPD chunked head needs a verified plain rmpad model with SP=1")
+                install_response_projection(actor_module)
+
             # some parameters may not in torch_dtype. TODO(zhangchi.usc1992) remove this after we switch to fsdp2
             actor_module.to(torch_dtype)
 
@@ -888,7 +899,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         if self._is_actor:
             actor_cfg = omega_conf_to_dataclass(self.config.actor)
             self.actor = DataParallelPPOActor(
-                config=actor_cfg, actor_module=self.actor_module_fsdp, actor_optimizer=self.actor_optimizer
+                config=actor_cfg, actor_module=self.actor_module_fsdp, actor_optimizer=self.actor_optimizer,
+                opd_head_chunk_rows=self.config.get("opd_head_chunk_rows", 0),
             )
 
         if self._is_rollout:
@@ -919,7 +931,10 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             with open_dict(self.config.ref):
                 self.config.ref.use_remove_padding = use_remove_padding
                 self.config.ref.use_fused_kernels = use_fused_kernels
-            self.ref_policy = DataParallelPPOActor(config=self.config.ref, actor_module=self.ref_module_fsdp)
+            self.ref_policy = DataParallelPPOActor(
+                config=self.config.ref, actor_module=self.ref_module_fsdp,
+                opd_head_chunk_rows=self.config.get("opd_head_chunk_rows", 0),
+            )
 
         if self._is_actor:
             self.flops_counter = FlopsCounter(self.actor_model_config)
@@ -1987,6 +2002,13 @@ class RewardModelWorker(Worker, DistProfilerExtension):
                 ulysses_sp_size=self.ulysses_sequence_parallel_size,
             )
 
+            if config.get("opd_response_projection", False):
+                from verl.models.transformers.direct_opd import install_response_projection
+
+                if direct_opd_teacher is None or config.model.fsdp_config.get("wrap_policy", {}).get("min_num_params", 0):
+                    raise ValueError("Direct-OPD projection requires a verified Teacher with a root-owned head")
+                install_response_projection(reward_module)
+
             reward_module.to(model_dtype)
 
         auto_wrap_policy = get_fsdp_wrap_policy(module=reward_module, config=self.config.model.fsdp_config)
@@ -2003,19 +2025,20 @@ class RewardModelWorker(Worker, DistProfilerExtension):
                 device_id=get_device_id(),
                 sharding_strategy=sharding_strategy,  # zero3
                 sync_module_states=True,
-                cpu_offload=CPUOffload(offload_params=True),
+                cpu_offload=None if config.get("opd_resident", False) else CPUOffload(offload_params=True),
                 forward_prefetch=self.config.model.fsdp_config.forward_prefetch,
                 device_mesh=self.device_mesh,
             )
         elif config.strategy == "fsdp2":
             assert CPUOffloadPolicy is not None, "PyTorch version >= 2.4 is required for using fully_shard API (FSDP2)"
-            cpu_offload = CPUOffloadPolicy(pin_memory=True)
+            cpu_offload = None if config.get("opd_resident", False) else CPUOffloadPolicy(pin_memory=True)
             fsdp_kwargs = {
                 "mesh": fsdp_mesh,
-                "offload_policy": cpu_offload,
                 "reshard_after_forward": config.model.fsdp_config.reshard_after_forward,
                 "shard_placement_fn": get_shard_placement_fn(fsdp_size=self.device_mesh.shape[-1]),
             }
+            if cpu_offload is not None:
+                fsdp_kwargs["offload_policy"] = cpu_offload
             full_state = reward_module.state_dict()
             apply_fsdp2(reward_module, fsdp_kwargs, config.model.fsdp_config)
             fsdp2_load_full_state_dict(reward_module, full_state, fsdp_mesh, cpu_offload)
@@ -2208,6 +2231,7 @@ class RewardModelWorker(Worker, DistProfilerExtension):
                 self.reward_module, inputs, device=torch.device(get_device_name(), get_device_id()),
                 token_budget=token_budget, logit_chunk_size=logit_chunk_size,
                 vocab_size=self.reward_module.config.vocab_size,
+                project_response_only=self.config.get("opd_response_projection", False),
             )
         return SequenceReply(self.rank, revision, digest, scores, failures, memory or None)
 

@@ -459,13 +459,17 @@ class DataParallelPPOActor(BasePPOActor):
         actor_optimizer (torch.optim.Optimizer, optional): Actor optimizer. Defaults to None.
     """
 
-    def __init__(self, config: ActorConfig, actor_module: nn.Module, actor_optimizer: torch.optim.Optimizer = None):
+    def __init__(
+        self, config: ActorConfig, actor_module: nn.Module, actor_optimizer: torch.optim.Optimizer = None,
+        *, opd_head_chunk_rows: int = 0,
+    ):
         """When optimizer is None, it is Reference Policy"""
         super().__init__(config)
         self.actor_module = actor_module
         self.actor_optimizer = actor_optimizer
         role = "Ref" if actor_optimizer is None else "Actor"
 
+        self.opd_head_chunk_rows = opd_head_chunk_rows
         self.use_remove_padding = self.config.get("use_remove_padding", False)
         if torch.distributed.get_rank() == 0:
             print(f"{role} use_remove_padding={self.use_remove_padding}")
@@ -487,6 +491,36 @@ class DataParallelPPOActor(BasePPOActor):
             else entropy_from_logits
         )
         self.device_name = get_device_name()
+
+    def _forward_opd_projection(
+        self, inputs, packed_ids, packed_positions, indices, temperature, calculate_entropy, top_k, candidate_ids,
+    ):
+        from verl.models.transformers.direct_opd import response_predictors
+
+        responses = inputs["responses"]
+        batch, length = responses.shape
+        valid, predictors = response_predictors(inputs["attention_mask"], indices, length)
+        targets = responses.reshape(-1)[valid]
+        candidates = None
+        if candidate_ids is not None:
+            candidates = candidate_ids.reshape(batch * length, top_k)[valid]
+        output = self.actor_module(
+            input_ids=packed_ids, attention_mask=None, position_ids=packed_positions, use_cache=False,
+            opd_projection=(0, predictors, targets, candidates, top_k, temperature,
+                            calculate_entropy, self.opd_head_chunk_rows),
+        )
+
+        def restore(values):
+            dimensions = values.shape[1:]
+            flat = values.new_zeros((batch * length, *dimensions))
+            return flat.index_copy(0, valid, values).reshape(batch, length, *dimensions)
+
+        return (
+            restore(output.entropy) if calculate_entropy else None,
+            restore(output.log_probs),
+            restore(output.candidate_ids) if top_k else None,
+            restore(output.candidate_log_probs) if top_k else None,
+        )
 
     def _forward_micro_batch(
         self, micro_batch, temperature, calculate_entropy=False, top_k=0, student_top_k_ids=None
@@ -534,6 +568,12 @@ class DataParallelPPOActor(BasePPOActor):
                     position_ids_rmpad = index_first_axis(
                         rearrange(position_ids.unsqueeze(-1), "b s ... -> (b s) ..."), indices
                     ).transpose(0, 1)
+
+                if self.opd_head_chunk_rows:
+                    return self._forward_opd_projection(
+                        micro_batch, input_ids_rmpad, position_ids_rmpad, indices,
+                        temperature, calculate_entropy, top_k, student_top_k_ids,
+                    )
 
                 if "image_bound" in multi_modal_inputs:
                     from verl.utils.dataset.vision_utils import process_multi_modal_inputs_for_minicpmo

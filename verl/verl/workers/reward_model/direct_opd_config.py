@@ -71,6 +71,25 @@ def default_training_config(model_root, *, arm, student_path, dataset, prompts, 
     return config
 
 
+def configure_teacher_runtime(registered, config, *, max_trajectory):
+    for key in ("max_input_tokens", "forward_token_budget", "rpc_sequences_per_rank", "logit_chunk_size"):
+        name = "max_input_tokens" if key == "max_input_tokens" else f"teacher_{key}"
+        value = config.get(f"opd_teacher_{key}", registered[name])
+        if type(value) is not int or value < 1:
+            raise ValueError(f"Require a positive integer for {name}")
+        registered[name] = value
+
+    for key in ("response_projection", "resident"):
+        if config.get(f"opd_teacher_{key}", False):
+            registered[f"teacher_{key}"] = True
+
+    if max_trajectory > min(registered["max_input_tokens"], registered["teacher_forward_token_budget"]):
+        raise ValueError(
+            f"Teacher must fit one trajectory of {max_trajectory} tokens in both max_input_tokens "
+            "and teacher_forward_token_budget"
+        )
+
+
 def read_config(filename, *, arm):
     if arm not in TRAINING_PAIRS:
         raise ValueError("Training arm must be E1, E2, or E3")

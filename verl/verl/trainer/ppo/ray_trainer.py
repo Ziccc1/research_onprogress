@@ -772,7 +772,11 @@ class RayPPOTrainer:
             from pathlib import Path
 
             from verl.workers.reward_model.direct_opd_admission import require_baseline_runtime, require_dense_rollout
-            from verl.workers.reward_model.direct_opd_config import default_training_config, read_config
+            from verl.workers.reward_model.direct_opd_config import (
+                configure_teacher_runtime,
+                default_training_config,
+                read_config,
+            )
 
             rollout = self.config.actor_rollout_ref.rollout
             actor = self.config.actor_rollout_ref.actor
@@ -787,8 +791,15 @@ class RayPPOTrainer:
                     default_model_root, arm=arm, student_path=student_path,
                     dataset=datasets[0], prompts=prompts, responses=rollout.n,
                 )
+                configure_teacher_runtime(
+                    self.direct_opd_arm_config, self.config,
+                    max_trajectory=self.config.data.max_prompt_length + self.config.data.max_response_length - 1,
+                )
             else:
                 self.direct_opd_arm_config = read_config(config_path, arm=arm)
+            head_chunk_rows = self.config.actor_rollout_ref.get("opd_head_chunk_rows", 0)
+            if type(head_chunk_rows) is not int or head_chunk_rows < 0 or (head_chunk_rows and not default_model_root):
+                raise ValueError("Direct-OPD chunked head is available for the default local model contract")
             require_dense_rollout(self.config.algorithm.get("rollout_correction"))
             require_baseline_runtime(self.config, formal=True)
             if (
@@ -1481,6 +1492,11 @@ class RayPPOTrainer:
                         cfg = OmegaConf.merge(self.config.reward_model, {"model": {
                             "path": section[side]["model"], "input_tokenizer": None, "use_remove_padding": False,
                         }, "ulysses_sequence_parallel_size": 1})
+                        with open_dict(cfg):
+                            if self.direct_opd_arm_config.get("teacher_response_projection", False):
+                                cfg.opd_response_projection = True
+                            if self.direct_opd_arm_config.get("teacher_resident", False):
+                                cfg.opd_resident = True
                         self.resource_pool_to_cls[resource_pool][worker_role(int(pair), side)] = RayClassWithInitArgs(
                             self.role_worker_mapping[Role.RewardModel], config=cfg,
                         )

@@ -86,6 +86,7 @@ ADAPTIVE_KL_LOSS_EPS=${ADAPTIVE_KL_LOSS_EPS:-0.01}
 ADAPTIVE_KL_LOSS_MIN_COEF=${ADAPTIVE_KL_LOSS_MIN_COEF:-0.5}
 ADAPTIVE_KL_LOSS_MAX_COEF=${ADAPTIVE_KL_LOSS_MAX_COEF:-2.5}
 MODEL_DTYPE=${MODEL_DTYPE:-fp32}
+TEACHER_MODEL_DTYPE=${TEACHER_MODEL_DTYPE:-${MODEL_DTYPE}}
 LOSS_AGG_MODE=${LOSS_AGG_MODE:-token-mean}
 PARALLEL_SIZE=${PARALLEL_SIZE:-1}
 OPTIM_LR=${OPTIM_LR:-1e-6}
@@ -151,6 +152,21 @@ if [ "${DIRECT_OPD_EVAL:-False}" = "True" ]; then
     DIRECT_OPD_OVERRIDES+=(+direct_opd_eval_frozen_checkpoint="$EVALUATION_FROZEN_CHECKPOINT"
       +direct_opd_eval_frozen_checkpoint_sha256="${EVALUATION_FROZEN_CHECKPOINT_SHA256:-}")
   fi
+fi
+for name in MAX_INPUT_TOKENS FORWARD_TOKEN_BUDGET RPC_SEQUENCES_PER_RANK LOGIT_CHUNK_SIZE; do
+  variable="OPD_TEACHER_${name}"
+  if [ -n "${!variable:-}" ]; then
+    DIRECT_OPD_OVERRIDES+=("+opd_teacher_${name,,}=${!variable}")
+  fi
+done
+if [ "${OPD_TEACHER_RESPONSE_PROJECTION:-False}" = "True" ]; then
+  DIRECT_OPD_OVERRIDES+=(+opd_teacher_response_projection=True)
+fi
+if [ "${OPD_TEACHER_RESIDENT:-False}" = "True" ]; then
+  DIRECT_OPD_OVERRIDES+=(+opd_teacher_resident=True)
+fi
+if [ -n "${OPD_HEAD_CHUNK_ROWS:-}" ]; then
+  DIRECT_OPD_OVERRIDES+=(+actor_rollout_ref.opd_head_chunk_rows="${OPD_HEAD_CHUNK_ROWS}")
 fi
 if [ "${OPD_PERF_METRICS:-False}" = "True" ]; then
   DIRECT_OPD_OVERRIDES+=(+actor_rollout_ref.opd_perf_metrics=True)
@@ -262,14 +278,14 @@ set +e
   reward_model.model.input_tokenizer=null \
   reward_model.model.use_remove_padding=True \
   reward_model.model.fsdp_config.param_offload=False \
-  +reward_model.model.dtype="${MODEL_DTYPE}" \
+  +reward_model.model.dtype="${TEACHER_MODEL_DTYPE}" \
   reward_model.micro_batch_size_per_gpu=24 \
   +teacher_ref_reward_model.enable="${TEACHER_REF_REWARD_MODEL_ENABLE}" \
   +teacher_ref_reward_model.model.path="${TEACHER_REF_MODEL_PATH}" \
   +teacher_ref_reward_model.model.input_tokenizer=null \
   +teacher_ref_reward_model.model.use_remove_padding=True \
   +teacher_ref_reward_model.model.fsdp_config.param_offload=False \
-  +teacher_ref_reward_model.model.dtype="${MODEL_DTYPE}" \
+  +teacher_ref_reward_model.model.dtype="${TEACHER_MODEL_DTYPE}" \
   +teacher_ref_reward_model.micro_batch_size_per_gpu=24 \
   custom_reward_function.path="${REPO_ROOT}/verl/verl/utils/reward_score/ttrl_math/__init__.py" \
   custom_reward_function.name=reward_func \
