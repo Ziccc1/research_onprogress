@@ -26,6 +26,9 @@ DEFAULT_TRAINING_PAIRS = TRAINING_PAIRS | {
     "E5": ("1", "2", "3", "4"),
     "JUSTRL_DEEPSCALER": ("1", "3"),
     "DEEPSCALER_DEEPMATH": ("3", "4"),
+    "JUSTRL_DEEPMATH": ("1", "4"),
+    "QUESTA_DEEPSCALER": ("2", "3"),
+    "QUESTA_DEEPMATH": ("2", "4"),
 }
 SEQUENTIAL_PAIR_ORDERS = {"JUSTRL_THEN_QUESTA": (1, 2), "QUESTA_THEN_JUSTRL": (2, 1)}
 S2D_DIRECT_IDS = "s2d-direct-ids-v1"

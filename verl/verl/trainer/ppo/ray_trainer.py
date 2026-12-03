@@ -1536,6 +1536,9 @@ class RayPPOTrainer:
                 teacher_ref_reward_model_cfg = OmegaConf.merge(
                     self.config.reward_model, self.config.teacher_ref_reward_model
                 )
+                with open_dict(teacher_ref_reward_model_cfg):
+                    if self.direct_opd_arm_config and self.direct_opd_arm_config.get("teacher_resident", False):
+                        teacher_ref_reward_model_cfg.opd_resident = True
                 teacher_ref_rm_cls = RayClassWithInitArgs(
                     self.role_worker_mapping[Role.RewardModel], config=teacher_ref_reward_model_cfg
                 )
