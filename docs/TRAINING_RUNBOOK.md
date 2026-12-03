@@ -165,6 +165,8 @@ python -m verl.workers.reward_model.direct_opd_metric_report checkpoints-from-mo
 | `CALCULATE_ROLLOUT_LOG_PROBS=False OPD_ROLLOUT_BF16_SYNC=True` | 省去 rollout 侧所采样 token 的 log-prob。同步的普通 BF16 vLLM 在 gather 前转换大型 DTensor 权重分片，保留每步权重更新。 |
 | `FREE_CACHE_ENGINE=False` | 对常驻 rollout 做独立 A/B。训练和 rollout 同时占用显存，首次验证应使用独占节点。权重同步后清空旧 prefix cache。 |
 
+默认 `teacher_rpc_sequences_per_rank=64`、`teacher_forward_token_budget=32768`，`CALCULATE_ROLLOUT_LOG_PROBS` 默认 `False`。这两项只影响打包与并行度，不改变每个 token 的分数。
+
 FP32 oracle 与 GPU 批形变化按容差比较。CPU 用例中，极端 BF16 全词表归一化与 FP64 的差为 0.00629，新的 FP32 归一化在 2e‑6 内。固定候选的合成 OPD 目标与旧 BF16 路径相比，log-prob、advantage 和梯度最大绝对差分别为 0.0421、1.67e‑4 和 0.00202，最小梯度余弦为 0.9633。切换精度或分块投影需要单独记录实验配置。路由复用的 CPU 对照保留逐张量和更新回执的 bitwise 一致性。
 
 ### 独立 32K 验证
