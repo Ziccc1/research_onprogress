@@ -36,7 +36,13 @@ from .direct_opd_scoring import (
     prepare_dense_reward,
     score_rollout,
 )
-from .direct_opd_sequence import FAILURE_CODES, SequenceScoringError, score_teacher_route, sequence_inputs
+from .direct_opd_sequence import (
+    FAILURE_CODES,
+    SequenceScoringError,
+    prepare_teacher_shards,
+    score_teacher_route,
+    sequence_inputs,
+)
 from .direct_opd_update import (
     CHECKPOINT_MANIFEST,
     SCORED_PAYLOAD_FIELDS,
@@ -280,6 +286,16 @@ class DenseTraining:
         inputs = sequence_inputs(rollout, self.config["max_input_tokens"])
         self.research_metrics["timing_s/direct_opd_pack_sequences"] = monotonic() - started
         mask = rollout.response_mask
+        prepared = None
+        if self.config.get("teacher_reuse_inputs", False):
+            started = monotonic()
+            widths = {group.world_size for group in groups.values()}
+            if len(widths) != 1 or min(widths) < 1 or len(mask) % min(widths):
+                raise ValueError("All Teacher routes must use the same evenly partitioned rank layout")
+            prepared = tuple(prepare_teacher_shards(
+                inputs, widths.pop(), self.config["teacher_rpc_sequences_per_rank"], put=ray.put,
+            ))
+            self.research_metrics["timing_s/direct_opd_prepare_teacher_shards"] = monotonic() - started
         receipts, shifts = [], {}
         for name, section in self.config["pairs"].items():
             pair = int(name)
@@ -289,7 +305,7 @@ class DenseTraining:
                 receipts.append(score_teacher_route(
                     inputs, rollout, groups[role], pair=pair, side=side, revision=section[side]["revision"],
                     config=self.config, report=report, transport=ray,
-                    perf=self.research_metrics if getattr(self, "measure", False) else None,
+                    perf=self.research_metrics if self.measure else None, prepared=prepared,
                 ))
                 rpc_seconds[f"pair{pair}_{side}"] = monotonic() - start
             shift = report[pair, "post"][0][mask] - report[pair, "pre"][0][mask]

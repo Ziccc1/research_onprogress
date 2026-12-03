@@ -87,6 +87,7 @@ ADAPTIVE_KL_LOSS_MIN_COEF=${ADAPTIVE_KL_LOSS_MIN_COEF:-0.5}
 ADAPTIVE_KL_LOSS_MAX_COEF=${ADAPTIVE_KL_LOSS_MAX_COEF:-2.5}
 MODEL_DTYPE=${MODEL_DTYPE:-fp32}
 TEACHER_MODEL_DTYPE=${TEACHER_MODEL_DTYPE:-${MODEL_DTYPE}}
+CALCULATE_ROLLOUT_LOG_PROBS=${CALCULATE_ROLLOUT_LOG_PROBS:-True}
 LOSS_AGG_MODE=${LOSS_AGG_MODE:-token-mean}
 PARALLEL_SIZE=${PARALLEL_SIZE:-1}
 OPTIM_LR=${OPTIM_LR:-1e-6}
@@ -161,6 +162,12 @@ for name in MAX_INPUT_TOKENS FORWARD_TOKEN_BUDGET RPC_SEQUENCES_PER_RANK LOGIT_C
 done
 if [ "${OPD_TEACHER_RESPONSE_PROJECTION:-False}" = "True" ]; then
   DIRECT_OPD_OVERRIDES+=(+opd_teacher_response_projection=True)
+fi
+if [ "${OPD_TEACHER_REUSE_INPUTS:-False}" = "True" ]; then
+  DIRECT_OPD_OVERRIDES+=(+opd_teacher_reuse_inputs=True)
+fi
+if [ "${OPD_ROLLOUT_BF16_SYNC:-False}" = "True" ]; then
+  DIRECT_OPD_OVERRIDES+=(+actor_rollout_ref.opd_rollout_bf16_sync=True)
 fi
 if [ "${OPD_TEACHER_RESIDENT:-False}" = "True" ]; then
   DIRECT_OPD_OVERRIDES+=(+opd_teacher_resident=True)
@@ -270,7 +277,7 @@ set +e
   actor_rollout_ref.rollout.val_kwargs.temperature=0.7 \
   actor_rollout_ref.rollout.val_kwargs.top_p=0.95 \
   actor_rollout_ref.rollout.repetition_penalty="${REPETITION_PENALTY}" \
-  actor_rollout_ref.rollout.calculate_log_probs=True \
+  actor_rollout_ref.rollout.calculate_log_probs="${CALCULATE_ROLLOUT_LOG_PROBS}" \
   actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=1 \
   reward_model.enable="${REWARD_MODEL_ENABLE}" \
   +reward_model.reward_kwargs.enable_format_reward=False \

@@ -178,6 +178,22 @@ def _verified_model_load_stage(action):
     return result
 
 
+def _materialize_rollout_weight(name, param, device, bf16_sync):
+    if not isinstance(param, DTensor):
+        return param
+    # The dense vLLM model loads these matrices into BF16 parameters. Keep
+    # small norms and buffers in their original dtype.
+    matrix_names = {
+        "embed_tokens", "lm_head", "q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj",
+    }
+    parts = name.rsplit(".", 2)
+    if bf16_sync and param.is_floating_point() and len(parts) >= 2 and parts[-1] == "weight" and parts[-2] in matrix_names:
+        param = param.to(device=device, dtype=torch.bfloat16, non_blocking=True)
+    else:
+        param = param.to(device=device, non_blocking=True)
+    return param.full_tensor()
+
+
 class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     """
     This worker can be instantiated as a standalone actor or a standalone rollout or a standalone reference policy
@@ -784,13 +800,21 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
         set_expandable_segments(False)
 
+        bf16_sync = self.config.get("opd_rollout_bf16_sync", False)
+        if bf16_sync and (
+            peft_config is not None or self.config.rollout.name != "vllm"
+            or self.config.rollout.mode != "sync" or self.config.rollout.dtype not in ("bfloat16", "bf16")
+            or self.actor_module_fsdp.config.model_type not in {"qwen2", "qwen3", "llama"}
+            or self.config.rollout.get("quantization")
+            or (self.config.rollout.get("engine_kwargs", {}).get("vllm") or {}).get("quantization")
+        ):
+            raise ValueError("BF16 shard sync requires a plain, unquantized BF16 synchronous vLLM engine")
         if peft_config is not None and self.base_sync_done:
             per_tensor_param = params.items() if isinstance(params, dict) else params  # Fixed: handle dict case
         else:
             device = get_device_id()  # used when fsdp2 set cpu_offload_policy
             per_tensor_param = (
-                (name, param.to(device, non_blocking=True).full_tensor() if isinstance(param, DTensor) else param)
-                for name, param in params.items()
+                (name, _materialize_rollout_weight(name, param, device, bf16_sync)) for name, param in params.items()
             )
 
         timing["rollout_sync_export"] = time.perf_counter() - timing_start

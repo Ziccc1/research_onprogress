@@ -79,7 +79,7 @@ def configure_teacher_runtime(registered, config, *, max_trajectory):
             raise ValueError(f"Require a positive integer for {name}")
         registered[name] = value
 
-    for key in ("response_projection", "resident"):
+    for key in ("response_projection", "resident", "reuse_inputs"):
         if config.get(f"opd_teacher_{key}", False):
             registered[f"teacher_{key}"] = True
 

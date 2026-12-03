@@ -314,7 +314,7 @@ class vLLMRollout(BaseRollout):
 
         kwargs = dict(
             n=1,
-            logprobs=0,  # can be set to 0 and let actor to recompute
+            logprobs=0 if config.calculate_log_probs else None,
             max_tokens=config.response_length,
             repetition_penalty=config.get("repetition_penalty", 1.0),
         )
@@ -607,6 +607,9 @@ class vLLMRollout(BaseRollout):
             model = self.inference_engine.llm_engine.model_executor.driver_worker.worker.model_runner.model
             patch_vllm_moe_model_weight_loader(model)
             model.load_weights(weights)
+            if not self.config.free_cache_engine and self.config.enable_prefix_caching:
+                if self.inference_engine.reset_prefix_cache() is False:
+                    raise RuntimeError("Could not invalidate the resident vLLM prefix cache after weight sync")
 
 
 # https://github.com/vllm-project/vllm/issues/13175

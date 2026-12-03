@@ -174,18 +174,10 @@ def _compact_rpc_tensor(tensor):
     return tensor.clone(memory_format=torch.contiguous_format)
 
 
-def score_teacher_route(inputs, rollout, group, *, pair, side, revision, config, report, transport, perf=None):
-    count = len(rollout.response_mask)
-    ranks = group.world_size
-    if ranks < 1 or count % ranks:
-        raise SequenceScoringError(pair, side, "TEACHER_SHARD_LAYOUT", "Batch must divide evenly across ranks")
-    scores = torch.full_like(rollout.student_log_probs, float("nan"), dtype=torch.float32)
-    failures = torch.full_like(scores, MISSING, dtype=torch.uint8)
-    report[pair, side] = (scores, failures)
-    rows_per_rpc = ranks * config["teacher_rpc_sequences_per_rank"]
-    settings = (revision, config["teacher_forward_token_budget"], config["teacher_logit_chunk_size"])
-    if perf is not None:
-        settings += (True,)
+def prepare_teacher_shards(inputs, ranks, sequences_per_rank, *, put=None):
+    """Prepare immutable RPC inputs and the expected exact digest for each rank."""
+    count = len(inputs["row_ids"])
+    rows_per_rpc = ranks * sequences_per_rank
     for start in range(0, count, rows_per_rpc):
         end = min(count, start + rows_per_rpc)
         # Bound the physical input width by the longest trajectory in this dispatch, shared by all ranks.
@@ -198,7 +190,28 @@ def score_teacher_route(inputs, rollout, group, *, pair, side, revision, config,
             {name: _compact_rpc_tensor(value) for name, value in zip(chunk, values, strict=True)}
             for values in zip(*(value.chunk(ranks) for value in chunk.values()), strict=True)
         ]
-        expected = [dense_payload_digest(shard, INPUT_FIELDS) for shard in shards]
+        digests = [dense_payload_digest(shard, INPUT_FIELDS) for shard in shards]
+        row_ids = [shard["row_ids"] for shard in shards]
+        yield start, end, row_ids, [put(shard) for shard in shards] if put else shards, digests
+
+
+def score_teacher_route(
+    inputs, rollout, group, *, pair, side, revision, config, report, transport, perf=None, prepared=None,
+):
+    count = len(rollout.response_mask)
+    ranks = group.world_size
+    if ranks < 1 or count % ranks:
+        raise SequenceScoringError(pair, side, "TEACHER_SHARD_LAYOUT", "Batch must divide evenly across ranks")
+    scores = torch.full_like(rollout.student_log_probs, float("nan"), dtype=torch.float32)
+    failures = torch.full_like(scores, MISSING, dtype=torch.uint8)
+    report[pair, side] = (scores, failures)
+    settings = (revision, config["teacher_forward_token_budget"], config["teacher_logit_chunk_size"])
+    if perf is not None:
+        settings += (True,)
+    batches = prepared if prepared is not None else prepare_teacher_shards(
+        inputs, ranks, config["teacher_rpc_sequences_per_rank"],
+    )
+    for start, end, row_ids, shards, expected in batches:
         deadline = monotonic() + config["rpc_timeout"]
         try:
             refs = group.score_direct_opd_sequences(shards, [settings] * ranks)
@@ -220,7 +233,7 @@ def score_teacher_route(inputs, rollout, group, *, pair, side, revision, config,
                 )
             ref = ready[0]
             rank = pending.pop(ref)
-            rows = shards[rank]["row_ids"]
+            rows = row_ids[rank]
             bounds = (int(rows[0]), int(rows[-1]) + 1)
             try:
                 reply = transport.get(ref, timeout=max(0, deadline - monotonic()))
