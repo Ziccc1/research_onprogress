@@ -175,8 +175,10 @@ def write_failed_batch(root, step, rollout, report, exc, *, required_pairs, sequ
 
 
 class DenseTraining:
-    def __init__(self, trainer, config, static_config, *, admission=None):
+    def __init__(self, trainer, config, static_config, *, admission=None, measure=False):
         self.trainer = trainer
+        self.measure = measure
+        self.research_metrics = {}
         self.config = {**config, "training_seed": admission["training_seed"]} if admission else config
         self.config_digest = _hash_json(static_config)
         self.committed_step = 0
@@ -211,7 +213,9 @@ class DenseTraining:
         sequence_report, pair_shifts, rpc_seconds = {}, None, {}
         direct_ids = self.config.get("contract") == S2D_DIRECT_IDS
         try:
+            started = monotonic()
             rollout = frozen_from_batch(batch, direct_ids=direct_ids)
+            self.research_metrics["timing_s/direct_opd_freeze"] = monotonic() - started
             self.pending_tokens = int(rollout.response_mask.sum().item())
             started = monotonic()
             if direct_ids:
@@ -224,6 +228,7 @@ class DenseTraining:
                 tensors = prepare_dense_reward(report, rollout, tuple(sorted(resources)))
                 rpc_seconds = getattr(scorer, "rpc_seconds", {})
             scoring_seconds = monotonic() - started
+            started = monotonic()
             scored_input = {
                 name: tensors[name] if name in tensors else batch.batch[name] for name in SCORED_PAYLOAD_FIELDS
             }
@@ -248,6 +253,7 @@ class DenseTraining:
                     warnings.warn(f"Could not save failed Dense batch: {log_error}", stacklevel=2)
             raise UpdateRejected(f"Dense scoring failed before update {step}: {exc}") from exc
         self.preparation = (manifest, shards)
+        self.research_metrics["timing_s/direct_opd_scored_receipt"] = monotonic() - started
         self.research_metrics["timing_s/direct_opd_scoring"] = scoring_seconds
         self.research_metrics.update({
             f"timing_s/direct_opd_rpc/{role}": seconds
@@ -255,6 +261,7 @@ class DenseTraining:
         })
         interval = self.config.get("metrics_interval", 0)
         max_states = self.config["metrics_max_states"] if interval and step % interval == 0 else 0
+        started = monotonic()
         try:
             self.research_metrics.update(training_research_metrics(
                 report, rollout, tensors, tau=self.config.get("tau"), epsilon=self.config.get("epsilon"),
@@ -263,12 +270,15 @@ class DenseTraining:
             ))
         except (ValueError, RuntimeError, ArithmeticError, TypeError) as exc:
             warnings.warn(f"Could not summarize Direct-OPD research metrics at step {step}: {exc}", stacklevel=2)
+        self.research_metrics["timing_s/direct_opd_research_metrics"] = monotonic() - started
         return tensors
 
     def score_sequences(self, rollout, groups, report, rpc_seconds):
         import ray
 
+        started = monotonic()
         inputs = sequence_inputs(rollout, self.config["max_input_tokens"])
+        self.research_metrics["timing_s/direct_opd_pack_sequences"] = monotonic() - started
         mask = rollout.response_mask
         receipts, shifts = [], {}
         for name, section in self.config["pairs"].items():
@@ -279,6 +289,7 @@ class DenseTraining:
                 receipts.append(score_teacher_route(
                     inputs, rollout, groups[role], pair=pair, side=side, revision=section[side]["revision"],
                     config=self.config, report=report, transport=ray,
+                    perf=self.research_metrics if getattr(self, "measure", False) else None,
                 ))
                 rpc_seconds[f"pair{pair}_{side}"] = monotonic() - start
             shift = report[pair, "post"][0][mask] - report[pair, "pre"][0][mask]
@@ -292,7 +303,10 @@ class DenseTraining:
             combined = 0.5 * values[0] + 0.5 * values[1]
         else:
             raise ValueError("Require one or two Teacher Pairs")
-        return dense_reward_from_shifts(rollout, combined), shifts, tuple(receipts)
+        started = monotonic()
+        tensors = dense_reward_from_shifts(rollout, combined)
+        self.research_metrics["timing_s/direct_opd_build_rewards"] = monotonic() - started
+        return tensors, shifts, tuple(receipts)
 
     def update_actor(self, batch, step):
         import ray
@@ -313,6 +327,7 @@ class DenseTraining:
             return ray.get(refs, timeout=remaining)
 
         def vote(_manifest, deadline):
+            started = monotonic()
             scored_payload = (
                 manifest.scored_input if isinstance(manifest, SequenceUpdateManifest) else self.scored_payload
             )
@@ -321,14 +336,21 @@ class DenseTraining:
             if len(batch) % self.actor.world_size:
                 raise ValueError("Cannot partition Dense payload evenly across the Actor ranks")
             payloads = tuple(actor_payload_digest(shard) for shard in batch.chunk(self.actor.world_size))
-            return tuple(wait(self.actor.prepare_dense_update(*token, payloads), deadline))
+            self.research_metrics["timing_s/direct_opd_update_digest"] = monotonic() - started
+            started = monotonic()
+            votes = tuple(wait(self.actor.prepare_dense_update(*token, payloads), deadline))
+            self.research_metrics["timing_s/direct_opd_update_vote"] = monotonic() - started
+            return votes
 
         def apply(_manifest, deadline):
             nonlocal output
             batch.meta_info["dense_update_token"] = token
             future = self.actor.apply_dense_update(batch)
             output = future.collect_fn(wait(future.futures, deadline))
-            return tuple(wait(self.actor.dense_update_receipt(*token), deadline))
+            started = monotonic()
+            receipts = tuple(wait(self.actor.dense_update_receipt(*token), deadline))
+            self.research_metrics["timing_s/direct_opd_update_receipt"] = monotonic() - started
+            return receipts
 
         coordinator.execute(prepare=lambda *_: shards, vote=vote, apply=apply, stop_group=self.stop_workers)
         self.coordinator = coordinator

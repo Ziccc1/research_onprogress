@@ -25,6 +25,7 @@ from collections import defaultdict
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pprint import pprint
+from time import perf_counter
 from typing import Optional
 
 import numpy as np
@@ -865,6 +866,7 @@ class RayPPOTrainer:
                     raise ValueError(f"{name} must be finite and positive")
                 self.direct_opd_arm_config[name] = value
             static_config = OmegaConf.to_container(self.config, resolve=True)
+            measure = static_config["actor_rollout_ref"].pop("opd_perf_metrics", False)
             registered = self.direct_opd_arm_config
             training_seed = rollout.get("seed", 0)
             if default_model_root:
@@ -875,7 +877,7 @@ class RayPPOTrainer:
                     dataset=datasets, resolved_settings=training_settings(self.config),
                 )
             self.direct_opd_training = DenseTraining(
-                self, registered, (static_config, registered, admission), admission=admission
+                self, registered, (static_config, registered, admission), admission=admission, measure=measure
             )
             print(f"Dense Teacher scoring contract: {registered['contract']}")
             self.direct_opd_student_identity = admission["student_identity"]
@@ -1869,6 +1871,7 @@ class RayPPOTrainer:
         )
         next_step_profile = False
 
+        step_started = perf_counter()
         for epoch in range(self.config.trainer.total_epochs):
             for batch_dict in self.train_dataloader:
                 metrics = {}
@@ -1913,8 +1916,8 @@ class RayPPOTrainer:
                         else:
                             gen_batch_output = self.async_rollout_manager.generate_sequences(gen_batch_output)
 
-                        timing_raw.update(gen_batch_output.meta_info["timing"])
-                        gen_batch_output.meta_info.pop("timing", None)
+                        timing_raw.update(gen_batch_output.meta_info.pop("timing"))
+                        metrics.update(reduce_metrics(gen_batch_output.meta_info.pop("metrics", {})))
 
                     if self.config.algorithm.adv_estimator == AdvantageEstimator.REMAX:
                         if self.reward_fn is None:
@@ -1971,15 +1974,20 @@ class RayPPOTrainer:
                         if not self.direct_opd_training.can_score(batch):
                             print(f"Next Dense batch exceeds token cap at {self.direct_opd_training.committed_tokens}")
                             return
-                        batch = batch.union(self.actor_rollout_wg.compute_log_prob(batch))
-                        rewards = self.direct_opd_training.score(
-                            batch, self.direct_opd_teacher_adapters, self.direct_opd_teacher_groups, self.global_steps,
-                        )
-                        for key, value in rewards.items():
-                            batch.batch[key] = value.to(batch.batch["student_top_k_log_probs"].device)
-                        valid_rewards = batch.batch["rm_scores"][batch.batch["response_mask"].bool()]
-                        metrics["delta_opd/weighted_reward_mean"] = valid_rewards.mean().item()
-                        del valid_rewards
+                        with marked_timer("direct_opd_student_log_prob", timing_raw):
+                            student_output = self.actor_rollout_wg.compute_log_prob(batch)
+                            metrics.update(reduce_metrics(student_output.meta_info.pop("metrics", {})))
+                            batch = batch.union(student_output)
+                        with marked_timer("direct_opd_score", timing_raw):
+                            rewards = self.direct_opd_training.score(
+                                batch, self.direct_opd_teacher_adapters, self.direct_opd_teacher_groups, self.global_steps,
+                            )
+                        with marked_timer("direct_opd_attach_rewards", timing_raw):
+                            for key, value in rewards.items():
+                                batch.batch[key] = value.to(batch.batch["student_top_k_log_probs"].device)
+                            valid_rewards = batch.batch["rm_scores"][batch.batch["response_mask"].bool()]
+                            metrics["delta_opd/weighted_reward_mean"] = valid_rewards.mean().item()
+                            del valid_rewards
                     with marked_timer("reward", timing_raw, color="yellow"):
                         # compute reward model score
                         if self.use_rm and "rm_scores" not in batch.batch.keys():
@@ -2345,6 +2353,7 @@ class RayPPOTrainer:
                                 ref_log_prob = self.ref_policy_wg.compute_ref_log_prob(batch)
                             else:
                                 ref_log_prob = self.actor_rollout_wg.compute_ref_log_prob(batch)
+                            metrics.update(reduce_metrics(ref_log_prob.meta_info.pop("metrics", {})))
                             batch = batch.union(ref_log_prob)
 
                     # compute values
@@ -3462,7 +3471,19 @@ class RayPPOTrainer:
                 if isinstance(self.train_dataloader.sampler, AbstractCurriculumSampler):
                     self.train_dataloader.sampler.update(batch=batch)
 
-                # TODO: make a canonical logger that supports various backend
+                # Measure successive steps at the same boundary, including dataloading, checkpoint and validation.
+                now = perf_counter()
+                metrics["timing_s/step_wall"] = now - step_started
+                metrics["perf/wall_tokens_per_s_per_gpu"] = (
+                    metrics["perf/total_num_tokens"] / (metrics["timing_s/step_wall"] * n_gpus)
+                )
+                step_started = now
+                if self.config.actor_rollout_ref.get("opd_perf_metrics", False):
+                    perf = {
+                        key: float(value) for key, value in metrics.items()
+                        if key.startswith(("timing_s/", "memory/", "perf/wall_", "response_length/"))
+                    }
+                    print("OPD_PERF " + json.dumps({"step": self.global_steps, **perf}, sort_keys=True))
                 logger.log(data=metrics, step=self.global_steps)
 
                 progress_bar.update(1)

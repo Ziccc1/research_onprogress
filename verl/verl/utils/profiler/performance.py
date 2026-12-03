@@ -195,6 +195,18 @@ def marked_timer(
     yield from _timer(name, timing_raw)
 
 
+@contextmanager
+def cuda_phase_memory(enabled: bool, metrics: dict[str, float], phase: str):
+    """Report scoped allocator peaks on the current rank without a device-wide synchronization."""
+    active = enabled and torch.cuda.is_available()
+    if active:
+        torch.cuda.reset_peak_memory_stats()
+    yield
+    if active:
+        metrics[f"memory/{phase}/max_allocated_gib"] = torch.cuda.max_memory_allocated() / 1024**3
+        metrics[f"memory/{phase}/max_reserved_gib"] = torch.cuda.max_memory_reserved() / 1024**3
+
+
 def reduce_timing(
     timing_raw: dict[str, float], reduce_op: torch.distributed.ReduceOp = torch.distributed.ReduceOp.AVG
 ) -> dict[str, float]:

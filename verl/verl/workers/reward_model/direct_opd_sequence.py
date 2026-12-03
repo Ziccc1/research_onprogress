@@ -134,6 +134,7 @@ class SequenceReply:
     input_digest: str
     scores: torch.Tensor
     failures: torch.Tensor
+    memory: dict[str, float] | None = None
 
 
 class SequenceScoringError(ValueError):
@@ -150,7 +151,7 @@ def _compact_rpc_tensor(tensor):
     return tensor.clone(memory_format=torch.contiguous_format)
 
 
-def score_teacher_route(inputs, rollout, group, *, pair, side, revision, config, report, transport):
+def score_teacher_route(inputs, rollout, group, *, pair, side, revision, config, report, transport, perf=None):
     count = len(rollout.response_mask)
     ranks = group.world_size
     if ranks < 1 or count % ranks:
@@ -160,6 +161,8 @@ def score_teacher_route(inputs, rollout, group, *, pair, side, revision, config,
     report[pair, side] = (scores, failures)
     rows_per_rpc = ranks * config["teacher_rpc_sequences_per_rank"]
     settings = (revision, config["teacher_forward_token_budget"], config["teacher_logit_chunk_size"])
+    if perf is not None:
+        settings += (True,)
     for start in range(0, count, rows_per_rpc):
         end = min(count, start + rows_per_rpc)
         # Bound the physical input width by the longest trajectory in this dispatch, shared by all ranks.
@@ -205,6 +208,9 @@ def score_teacher_route(inputs, rollout, group, *, pair, side, revision, config,
             if monotonic() >= deadline:
                 raise SequenceScoringError(pair, side, "TEACHER_RPC_TIMEOUT", "Reply exceeded deadline",
                                            rank=rank, rows=bounds)
+            if perf is not None:
+                for key, value in (reply.memory or {}).items():
+                    perf[key] = max(perf.get(key, 0.0), value)
             scores[rows], failures[rows] = reply.scores, reply.failures
         invalid = (failures[start:end] != OK) & rollout.response_mask[start:end].unsqueeze(-1)
         if invalid.any():

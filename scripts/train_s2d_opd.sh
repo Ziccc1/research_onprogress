@@ -152,6 +152,9 @@ if [ "${DIRECT_OPD_EVAL:-False}" = "True" ]; then
       +direct_opd_eval_frozen_checkpoint_sha256="${EVALUATION_FROZEN_CHECKPOINT_SHA256:-}")
   fi
 fi
+if [ "${OPD_PERF_METRICS:-False}" = "True" ]; then
+  DIRECT_OPD_OVERRIDES+=(+actor_rollout_ref.opd_perf_metrics=True)
+fi
 if [ -n "${ROLLOUT_SEED:-}" ]; then
   DIRECT_OPD_OVERRIDES+=(++actor_rollout_ref.rollout.seed="${ROLLOUT_SEED}")
 fi
