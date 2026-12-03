@@ -26,8 +26,8 @@ from uuid import uuid4
 import numpy as np
 import torch
 
-from .direct_opd_config import S2D_DIRECT_IDS, worker_role
-from .direct_opd_metrics import stable_prompt_key, training_research_metrics
+from .direct_opd_config import S2D_DIRECT_IDS, teacher_score_routes, worker_role
+from .direct_opd_metrics import implicit_reward_metrics, stable_prompt_key
 from .direct_opd_scoring import (
     FrozenRollout,
     TeacherRPCError,
@@ -59,6 +59,13 @@ from .direct_opd_update import (
     publish_initial_checkpoint,
     verify_checkpoint_manifest,
 )
+
+TEACHER_NAMES = {
+    "JustRL-DeepSeek-1.5B": "justrl_deepseek",
+    "QuestA-Nemotron-1.5B": "questa_nemotron",
+    "DeepScaleR-1.5B-Preview": "deepscaler",
+    "DeepMath-1.5B": "deepmath",
+}
 
 
 def frozen_from_batch(batch, *, direct_ids=False):
@@ -189,6 +196,8 @@ class DenseTraining:
         self.config_digest = _hash_json(static_config)
         self.committed_step = 0
         self.committed_tokens = 0
+        self.cumulative_gpu_hours = 0.0
+        self.cumulative_rollout_tokens = 0
         self.max_tokens = admission["max_effective_student_tokens"] if admission is not None else None
         self.pending_tokens = 0
         self.coordinator = None
@@ -212,13 +221,23 @@ class DenseTraining:
             except Exception as exc:
                 warnings.warn(f"Could not stop a Dense worker after update {update_id}: {exc}", stacklevel=2)
 
+    def teacher_pairs_for_step(self, resources, step):
+        schedule = self.config.get("pair_schedule")
+        if schedule is None:
+            return tuple(sorted(resources))
+        if not 1 <= step <= schedule[-1][0]:
+            raise ValueError(f"Training step {step} is outside the Teacher schedule")
+        return next((pair,) for last_step, pair in schedule if step <= last_step)
+
     def score(self, batch, resources, teacher_groups, step):
         self.preparation = None
+        self.diagnostics = {}
         self.research_metrics = {}
         scorer, rollout, report = None, None, {}
         sequence_report, pair_shifts, rpc_seconds = {}, None, {}
         direct_ids = self.config.get("contract") == S2D_DIRECT_IDS
         try:
+            active_pairs = self.teacher_pairs_for_step(resources, step)
             started = monotonic()
             rollout = frozen_from_batch(batch, direct_ids=direct_ids)
             self.research_metrics["timing_s/direct_opd_freeze"] = monotonic() - started
@@ -226,12 +245,12 @@ class DenseTraining:
             started = monotonic()
             if direct_ids:
                 tensors, pair_shifts, shards = self.score_sequences(
-                    rollout, teacher_groups, sequence_report, rpc_seconds,
+                    rollout, teacher_groups, sequence_report, rpc_seconds, active_pairs,
                 )
             else:
                 scorer = configured_scorer(self.config, teacher_groups, self.stop_workers)
                 score_rollout(rollout, resources, scorer, self.config, report=report)
-                tensors = prepare_dense_reward(report, rollout, tuple(sorted(resources)))
+                tensors = prepare_dense_reward(report, rollout, active_pairs)
                 rpc_seconds = getattr(scorer, "rpc_seconds", {})
             scoring_seconds = monotonic() - started
             started = monotonic()
@@ -242,7 +261,7 @@ class DenseTraining:
             ranks = tuple(str(rank) for rank in range(self.actor.world_size))
             if direct_ids:
                 manifest = SequenceUpdateManifest(
-                    str(step), ranks, self.scored_payload, tuple(sorted(resources)), shards,
+                    str(step), ranks, self.scored_payload, active_pairs, shards,
                 )
             else:
                 manifest, shards = prepare_update(report, scorer.routes, step, ranks)
@@ -252,7 +271,7 @@ class DenseTraining:
             if rollout is not None:
                 try:
                     write_failed_batch(
-                        self.checkpoint_root, step, rollout, report, exc, required_pairs=resources.keys(),
+                        self.checkpoint_root, step, rollout, report, exc, required_pairs=active_pairs,
                         sequence_report=sequence_report,
                     )
                 except OSError as log_error:
@@ -262,24 +281,65 @@ class DenseTraining:
         self.research_metrics["timing_s/direct_opd_scored_receipt"] = monotonic() - started
         self.research_metrics["timing_s/direct_opd_scoring"] = scoring_seconds
         self.research_metrics.update({
-            f"timing_s/direct_opd_rpc/{role}": seconds
-            for role, seconds in rpc_seconds.items()
+            f"timing_s/direct_opd_rpc/{role}": seconds for role, seconds in rpc_seconds.items()
         })
-        interval = self.config.get("metrics_interval", 0)
-        max_states = self.config["metrics_max_states"] if interval and step % interval == 0 else 0
+        if self.config.get("pair_schedule") is not None:
+            self.diagnostics["training/active_teacher_pair"] = active_pairs[0]
+        self.diagnostics["training/teacher_count"] = len(active_pairs)
+        self.diagnostics["training/teacher_scoring_checkpoint_count"] = len(rpc_seconds)
+        for side, name in (("post", "teacher"), ("pre", "teacher_reference")):
+            self.diagnostics[f"efficiency/{name}_forward_wall_seconds"] = sum(
+                seconds for role, seconds in rpc_seconds.items() if role.endswith(f"_{side}")
+            )
         started = monotonic()
         try:
-            self.research_metrics.update(training_research_metrics(
-                report, rollout, tensors, tau=self.config.get("tau"), epsilon=self.config.get("epsilon"),
-                max_states=max_states, pair_shifts=pair_shifts,
-                directional_only=self.config.get("directional_metrics_only", False),
-            ))
+            average = tensors["delta_log_ratio"][rollout.response_mask]
+            if pair_shifts is None:
+                pair_shifts = {
+                    pair: torch.tensor(
+                        [row[pair]["shift"] for row in report.values()], dtype=average.dtype,
+                    ).view_as(average)
+                    for pair in active_pairs
+                }
+            names = {
+                pair: TEACHER_NAMES.get(
+                    Path(self.config["pairs"][str(pair)]["post"]["model"]).parent.name, f"teacher_{pair}",
+                )
+                for pair in active_pairs
+            }
+            sources = {
+                name if list(names.values()).count(name) == 1 else f"{name}_{pair}": pair_shifts[pair]
+                for pair, name in names.items()
+            }
+            self.diagnostics.update(implicit_reward_metrics(sources, average, include_geometry=step % 10 == 0))
         except (ValueError, RuntimeError, ArithmeticError, TypeError) as exc:
-            warnings.warn(f"Could not summarize Direct-OPD research metrics at step {step}: {exc}", stacklevel=2)
+            warnings.warn(f"Could not summarize Direct-OPD implicit rewards at step {step}: {exc}", stacklevel=2)
         self.research_metrics["timing_s/direct_opd_research_metrics"] = monotonic() - started
         return tensors
 
-    def score_sequences(self, rollout, groups, report, rpc_seconds):
+    def record_step_efficiency(self, batch, *, step_seconds, reference_seconds, n_gpus):
+        lengths = batch.non_tensor_batch.get("generated_token_count")
+        if lengths is None:
+            lengths = batch.batch["response_mask"].sum(dim=-1).detach().cpu().numpy()
+        rollout_tokens = int(np.sum(lengths))
+        self.cumulative_rollout_tokens += rollout_tokens
+        self.cumulative_gpu_hours += step_seconds * n_gpus / 3600
+        diagnostics = {
+            "student/response_length_mean_tokens": float(np.mean(lengths)),
+            "efficiency/step_wall_seconds": step_seconds,
+            "efficiency/student_reference_forward_wall_seconds": reference_seconds,
+            "efficiency/cumulative_gpu_hours": self.cumulative_gpu_hours,
+            "efficiency/rollout_tokens": rollout_tokens,
+            "efficiency/cumulative_rollout_tokens": self.cumulative_rollout_tokens,
+        }
+        reasons = batch.non_tensor_batch.get("generation_finish_reason")
+        if reasons is not None:
+            known = [reason for reason in reasons if reason is not None]
+            if known:
+                diagnostics["student/truncation_ratio"] = known.count("length") / len(known)
+        return diagnostics
+
+    def score_sequences(self, rollout, groups, report, rpc_seconds, active_pairs):
         import ray
 
         started = monotonic()
@@ -296,29 +356,35 @@ class DenseTraining:
                 inputs, widths.pop(), self.config["teacher_rpc_sequences_per_rank"], put=ray.put,
             ))
             self.research_metrics["timing_s/direct_opd_prepare_teacher_shards"] = monotonic() - started
+        routes = teacher_score_routes(self.config)
+        route_digests = {}
         receipts, shifts = [], {}
-        for name, section in self.config["pairs"].items():
-            pair = int(name)
+        for pair in active_pairs:
             for side in ("pre", "post"):
-                start = monotonic()
-                role = worker_role(pair, side)
-                receipts.append(score_teacher_route(
-                    inputs, rollout, groups[role], pair=pair, side=side, revision=section[side]["revision"],
-                    config=self.config, report=report, transport=ray,
-                    perf=self.research_metrics if self.measure else None, prepared=prepared,
-                ))
-                rpc_seconds[f"pair{pair}_{side}"] = monotonic() - start
+                route = routes[pair, side]
+                if route not in route_digests:
+                    start = monotonic()
+                    scorer_pair, scorer_side = route
+                    snapshot = self.config["pairs"][str(scorer_pair)][scorer_side]
+                    _, route_digests[route] = score_teacher_route(
+                        inputs, rollout, groups[worker_role(*route)], pair=scorer_pair, side=scorer_side,
+                        revision=snapshot["revision"], config=self.config, report=report, transport=ray,
+                        perf=self.research_metrics if self.measure else None, prepared=prepared,
+                    )
+                    rpc_seconds[f"pair{scorer_pair}_{scorer_side}"] = monotonic() - start
+                # Each logical side keeps a receipt, even when it shares the verified score tensor.
+                report[pair, side] = report[route]
+                receipts.append((worker_role(pair, side), route_digests[route]))
             shift = report[pair, "post"][0][mask] - report[pair, "pre"][0][mask]
             if not shift.isfinite().all():
                 raise SequenceScoringError(pair, None, "NONFINITE_SHIFT", "Pre/Post difference overflowed")
             shifts[pair] = shift
         values = list(shifts.values())
-        if len(values) == 1:
-            combined = values[0]
-        elif len(values) == 2:
-            combined = 0.5 * values[0] + 0.5 * values[1]
-        else:
-            raise ValueError("Require one or two Teacher Pairs")
+        combined = values[0]
+        if len(values) > 1:
+            combined = combined / len(values)
+            for shift in values[1:]:
+                combined.add_(shift / len(values))
         started = monotonic()
         tensors = dense_reward_from_shifts(rollout, combined)
         self.research_metrics["timing_s/direct_opd_build_rewards"] = monotonic() - started
@@ -380,6 +446,10 @@ class DenseTraining:
             self.committed_tokens + int(batch.batch["response_mask"].sum().item()) <= self.max_tokens
         )
 
+    def checkpoint_at_teacher_switch(self, step):
+        schedule = self.config.get("pair_schedule")
+        return schedule is not None and step == schedule[0][0]
+
     def checkpoint_before_budget_risk(self, maximum_next_batch):
         return self.max_tokens is not None and self.max_tokens - self.committed_tokens < maximum_next_batch
 
@@ -414,6 +484,8 @@ class DenseTraining:
             state = {
                 "kl_loss_coef": float(self.trainer.config.actor_rollout_ref.actor.kl_loss_coef),
                 "effective_student_tokens": self.committed_tokens,
+                "cumulative_gpu_hours": self.cumulative_gpu_hours,
+                "cumulative_rollout_tokens": self.cumulative_rollout_tokens,
                 "python_rng": random.getstate(),
                 "numpy_rng": np.random.get_state(),
                 "torch_rng": torch.get_rng_state(),
@@ -464,6 +536,8 @@ class DenseTraining:
             self.trainer.train_dataloader.load_state_dict(data)
             self.trainer.config.actor_rollout_ref.actor.kl_loss_coef = state["kl_loss_coef"]
             self.committed_tokens = state["effective_student_tokens"]
+            self.cumulative_gpu_hours = state.get("cumulative_gpu_hours", 0.0)
+            self.cumulative_rollout_tokens = state.get("cumulative_rollout_tokens", self.committed_tokens)
             random.setstate(state["python_rng"])
             np.random.set_state(state["numpy_rng"])
             torch.set_rng_state(state["torch_rng"])

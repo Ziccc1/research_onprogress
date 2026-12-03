@@ -189,7 +189,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tokens", type=int, choices=(2048, 4096, 8192), default=2048)
     parser.add_argument("--prompt-tokens", type=int, default=1024)
-    parser.add_argument("--arm", choices=("E1", "E2", "E3"), default="E3")
+    parser.add_argument(
+        "--arm",
+        choices=(
+            "E1",
+            "E2",
+            "E3",
+            "E4",
+            "E5",
+            "JUSTRL_DEEPSCALER",
+            "DEEPSCALER_DEEPMATH",
+        ),
+        default="E3",
+    )
     parser.add_argument("--steps", type=int, default=6)
     parser.add_argument("--warmup", type=int, default=1)
     parser.add_argument("--variant", choices=VARIANTS, default="all")

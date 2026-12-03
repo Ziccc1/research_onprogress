@@ -37,7 +37,7 @@ export JS_TOKEN_FILTER_ENABLED=False
 export TOKEN_SELECTION_SCORE=divergence
 export REWARD_MODEL_ENABLE=False
 export TEACHER_REF_REWARD_MODEL_ENABLE=False
-export LOGGER=${LOGGER:-"['console']"}
+export LOGGER=${LOGGER:-"['console', 'wandb']"}
 export MANAGE_RAY=${MANAGE_RAY:-False}
 
 exec bash "${SCRIPT_DIR}/train_s2d_opd.sh"

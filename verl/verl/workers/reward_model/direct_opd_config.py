@@ -21,6 +21,13 @@ from pathlib import Path
 from .direct_opd_mapping import CONTRACT
 
 TRAINING_PAIRS = {"E1": ("1",), "E2": ("2",), "E3": ("1", "2")}
+DEFAULT_TRAINING_PAIRS = TRAINING_PAIRS | {
+    "E4": ("1", "2", "3"),
+    "E5": ("1", "2", "3", "4"),
+    "JUSTRL_DEEPSCALER": ("1", "3"),
+    "DEEPSCALER_DEEPMATH": ("3", "4"),
+}
+SEQUENTIAL_PAIR_ORDERS = {"JUSTRL_THEN_QUESTA": (1, 2), "QUESTA_THEN_JUSTRL": (2, 1)}
 S2D_DIRECT_IDS = "s2d-direct-ids-v1"
 
 
@@ -28,26 +35,49 @@ def worker_role(pair, side):
     return f"direct_opd_pair_{pair}_{side}"
 
 
+def snapshot_key(section):
+    return section["model"], section["tokenizer"], section["revision"]
+
+
+def teacher_score_routes(config):
+    """Map logical pair sides to physical scorers for the configured contract."""
+    routes = {}
+    pre_routes = {}
+    for pair, section in sorted(config["pairs"].items(), key=lambda item: int(item[0])):
+        pair = int(pair)
+        pre = (pair, "pre")
+        # Direct-ID sides consume the same Student tensors. Mapped sides may use different contexts.
+        if config["contract"] == S2D_DIRECT_IDS:
+            routes[pre] = pre_routes.setdefault(snapshot_key(section["pre"]), pre)
+        else:
+            routes[pre] = pre
+        routes[pair, "post"] = (pair, "post")
+    return routes
+
+
 def default_training_config(model_root, *, arm, student_path, dataset, prompts, responses):
     """Use the default snapshots without reading an experiment manifest."""
-    if arm not in TRAINING_PAIRS:
-        raise ValueError("Training arm must be E1, E2, or E3")
+    order = SEQUENTIAL_PAIR_ORDERS.get(arm)
+    pair_ids = DEFAULT_TRAINING_PAIRS.get(arm) if order is None else TRAINING_PAIRS["E3"]
+    if pair_ids is None:
+        raise ValueError(f"Unknown default Direct-OPD training arm: {arm}")
     root = Path(model_root)
 
     def snapshot(path):
         return {"model": str(path), "tokenizer": str(path), "revision": path.name}
 
+    deepseek = root / "DeepSeek-R1-Distill-Qwen-1.5B" / "ad9f0ae0864d7fbcd1cd905e3c6c5b069cc8b562"
+    nemotron = root / "OpenMath-Nemotron-1.5B" / "59280da0e5508b98f4ae90e8886442f28ed561cb"
+    sources = {
+        "1": (deepseek, root / "JustRL-DeepSeek-1.5B" / "0637e4096c789c67f9eecbe8355e0bdeddede1c2"),
+        "2": (nemotron, root / "QuestA-Nemotron-1.5B" / "5c0f7ec8aec547b31af6e125ea57e30622612a15"),
+        "3": (deepseek, root / "DeepScaleR-1.5B-Preview" / "e3f524ce413a296b4d388e7560dd5c82c1c56725"),
+        "4": (deepseek, root / "DeepMath-1.5B" / "e234ce1e7ca64e982a586e97c3411e2f75da9068"),
+    }
     pairs = {}
-    if "1" in TRAINING_PAIRS[arm]:
-        pairs["1"] = {
-            "pre": snapshot(root / "DeepSeek-R1-Distill-Qwen-1.5B" / "ad9f0ae0864d7fbcd1cd905e3c6c5b069cc8b562"),
-            "post": snapshot(root / "JustRL-DeepSeek-1.5B" / "0637e4096c789c67f9eecbe8355e0bdeddede1c2"),
-        }
-    if "2" in TRAINING_PAIRS[arm]:
-        pairs["2"] = {
-            "pre": snapshot(root / "OpenMath-Nemotron-1.5B" / "59280da0e5508b98f4ae90e8886442f28ed561cb"),
-            "post": snapshot(root / "QuestA-Nemotron-1.5B" / "5c0f7ec8aec547b31af6e125ea57e30622612a15"),
-        }
+    for pair in pair_ids:
+        pre, post = sources[pair]
+        pairs[pair] = {"pre": snapshot(pre), "post": snapshot(post)}
     config = {
         "student": snapshot(Path(student_path)),
         "pairs": pairs,
@@ -63,11 +93,8 @@ def default_training_config(model_root, *, arm, student_path, dataset, prompts, 
         "teacher_forward_token_budget": 8192,
         "teacher_logit_chunk_size": 64,
     }
-    if arm == "E3":
-        # Diagnostic defaults for the launcher. Formal analysis registers its own thresholds.
-        config.update(
-            metrics_interval=20, metrics_max_states=1024, tau=0.0, epsilon=1e-8, directional_metrics_only=True,
-        )
+    if order is not None:
+        config["pair_schedule"] = ((150, order[0]), (300, order[1]))
     return config
 
 
@@ -106,19 +133,6 @@ def read_config(filename, *, arm):
             raise ValueError(f"Require positive integer {key}")
     if not math.isfinite(config["rpc_timeout"]) or config["rpc_timeout"] <= 0:
         raise ValueError("Require a positive scoring timeout")
-    interval = config.get("metrics_interval", 0)
-    max_states = config.get("metrics_max_states", 0)
-    if (
-        type(interval) is not int or interval < 0 or type(max_states) is not int or max_states < 0
-        or bool(interval) != bool(max_states)
-    ):
-        raise ValueError("Enable periodic metrics using positive metrics_interval and metrics_max_states")
-    tau, epsilon = config.get("tau"), config.get("epsilon")
-    if interval and (
-        type(tau) not in (int, float) or not math.isfinite(tau) or tau < 0
-        or type(epsilon) not in (int, float) or not math.isfinite(epsilon) or epsilon <= 0
-    ):
-        raise ValueError("Periodic research metrics require the registered tau and epsilon")
     config["registered_pairs"] = config["pairs"]
     config["pairs"] = {pair: config["pairs"][pair] for pair in TRAINING_PAIRS[arm]}
     return config

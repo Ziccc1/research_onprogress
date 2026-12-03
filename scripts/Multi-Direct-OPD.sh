@@ -2,12 +2,13 @@
 set -euo pipefail
 
 if [ "$#" -gt 1 ]; then
-  printf '%s\n' 'Usage: bash scripts/Multi-Direct-OPD.sh [E1|E2|E3]' >&2
+  printf '%s\n' 'Usage: bash scripts/Multi-Direct-OPD.sh [E1|E2|E3|E4|E5|JUSTRL_DEEPSCALER|DEEPSCALER_DEEPMATH|JUSTRL_THEN_QUESTA|QUESTA_THEN_JUSTRL]' >&2
   exit 2
 fi
 case "${1:-E3}" in
-  E1|E2|E3) export DIRECT_OPD_TRAINING_ARM="${1:-E3}" ;;
-  *) printf '%s\n' 'Choose training arm E1, E2, or E3' >&2; exit 2 ;;
+  E1|E2|E3|E4|E5|JUSTRL_DEEPSCALER|DEEPSCALER_DEEPMATH|JUSTRL_THEN_QUESTA|QUESTA_THEN_JUSTRL)
+    export DIRECT_OPD_TRAINING_ARM="${1:-E3}" ;;
+  *) printf '%s\n' "Unknown Direct-OPD training arm: $1" >&2; exit 2 ;;
 esac
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
@@ -19,9 +20,16 @@ export DIRECT_OPD_DEFAULT_MODEL_ROOT="$MODEL_ROOT"
 unset DIRECT_OPD_TRAINING_CONFIG
 
 export ROLLOUT_SEED="${TRAINING_SEED:-42}"
-export EXPERIMENT_NAME="${EXPERIMENT_NAME:-direct_opd_${DIRECT_OPD_TRAINING_ARM}_default_seed${ROLLOUT_SEED}}"
+export TOTAL_TRAINING_STEPS="${TOTAL_TRAINING_STEPS:-300}"
+if [[ "$DIRECT_OPD_TRAINING_ARM" == E4 || "$DIRECT_OPD_TRAINING_ARM" == E5 ]]; then
+  export VAL_AT_END="${VAL_AT_END:-False}"
+  default_experiment_name="direct_opd_${DIRECT_OPD_TRAINING_ARM}_scale${TOTAL_TRAINING_STEPS}_seed${ROLLOUT_SEED}"
+else
+  default_experiment_name="direct_opd_${DIRECT_OPD_TRAINING_ARM}_default_seed${ROLLOUT_SEED}"
+fi
+export EXPERIMENT_NAME="${EXPERIMENT_NAME:-$default_experiment_name}"
 export JS_TOKEN_FILTER_ENABLED=False TOKEN_SELECTION_SCORE=divergence TOP_K_STRATEGY=only_stu LOG_PROB_TOP_K=16
 export REWARD_WEIGHT_MODE=student_p ADV_ESTIMATOR=token_reward_direct LOSS_AGG_MODE=token-mean
 export REWARD_MODEL_ENABLE=True TEACHER_REF_REWARD_MODEL_ENABLE=False VAL_ONLY=False VAL_BEFORE_TRAIN=False
-export LOGGER=${LOGGER:-"['console']"} MANAGE_RAY=${MANAGE_RAY:-False}
+export LOGGER=${LOGGER:-"['console', 'wandb']"} MANAGE_RAY=${MANAGE_RAY:-False}
 exec bash "$repo/scripts/train_s2d_opd.sh"

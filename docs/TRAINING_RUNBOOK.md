@@ -8,13 +8,25 @@
 bash scripts/Multi-Direct-OPD.sh
 ~~~
 
-默认 E3，也可以传入 E1 或 E2。每步 128 题，每题 4 条回答，默认 8 卡、seed 42、300 步。训练和验证输出上限分别为 2,048 和 32,768 token。此入口直接核对本地模型、tokenizer 和训练数据，使用步数上限和独立的 checkpoint 目录，无需填写实验配置、审计清单和准入 JSON。
+默认 E3，也可以传入 E1–E5、`JUSTRL_DEEPSCALER` 或 `DEEPSCALER_DEEPMATH`。每步 128 题，每题 4 条回答，默认 8 卡、seed 42。默认训练 300 步，每 20 步保存 checkpoint 并评测 AIME24/25。训练和验证输出上限分别为 2,048 和 32,768 token。此入口直接核对本地模型、tokenizer 和训练数据，使用步数上限和独立的 checkpoint 目录，无需填写实验配置、审计清单和准入 JSON。
 
 默认入口沿用 S2D 的直接 ID 评分。日志会打印 `Dense Teacher scoring contract: s2d-direct-ids-v1`。每个状态的 Teacher 前缀来自 Student 的有效输入和已采样历史，保留 Student Position IDs。Teacher 在前缀末位置用原 Student Top-16 ID 读取 log-prob。Qwen3 的 `151667` 按同编号输出列处理，采样到该 ID 后，后续状态仍把原编号作为历史输入。词表越界、评分缺失或非有限分数会拒绝更新。这个设置只验证数值索引和评分，跨模型 ID 的 Token 语义仍可能不同。
 
 默认入口按完整轨迹分配 Teacher rank。每条轨迹对每个 Teacher checkpoint 做一次因果前向，按有效响应位置分块在 FP32 中计算完整词表的 `logsumexp`，返回原始 Top-16 对应的分数。前向按统一宽度限制每个 micro-batch 的填充 Token 数，各 rank 执行相同数量的 FSDP 前向。Driver 按原批次顺序校验并合并张量。成功批次保留评分回执，评分失败会随 JSONL 保存已返回的分数与失败码张量（同名 `.pt`）。服务器首步耗时和峰值显存需实测。
 
 评分契约参与 checkpoint 恢复校验。从旧版默认入口切换时，给每个臂设置新的 `EXPERIMENT_NAME`，使用新的 checkpoint 目录。E1–E3 对照应使用同一评分契约。
+
+## 顺序 Teacher 对照
+
+两个方向均从初始 Student 连续训练 300 步。第 150 步使用第一组 Teacher，第 151 步切到第二组。两组模型在启动时加载，每步只评分当步 Pair 的 Pre/Post 两侧。训练配置、评分契约和评测设定与 E1–E3 一致。
+
+~~~bash
+# 配置与已完成 E1–E3 配对的 TRAINING_SEED、数据和验证设置
+TOTAL_TRAINING_STEPS=300 bash scripts/Multi-Direct-OPD.sh JUSTRL_THEN_QUESTA
+TOTAL_TRAINING_STEPS=300 bash scripts/Multi-Direct-OPD.sh QUESTA_THEN_JUSTRL
+~~~
+
+默认目录按实验臂和 seed 分开。若覆盖 EXPERIMENT_NAME 或 CHECKPOINT_DIR，为每个方向分配独立路径。每次运行额外保存 global_step_150，清理 checkpoint 时保留它及 global_step_300。从本臂存档恢复时，依据已提交步数选择下一步 Teacher，并恢复 Actor、Optimizer、Scheduler、KL 系数、RNG 和数据游标。日志中的 training/active_teacher_pair 为当步 Pair，training/effective_student_tokens 为累计有效 Student Token，两段各自的消耗可由第 150 和第 300 步累计数计算。正式比较使用同一独立评测协议下的第 300 步 checkpoint。
 
 ## 登记实验
 
@@ -111,15 +123,16 @@ EVALUATION_SPLIT=validation EVALUATION_SEED=REGISTERED_INTEGER \
 
 留出用 EVALUATION_SPLIT=heldout，另设 EVALUATION_FROZEN_CHECKPOINT 和 EVALUATION_FROZEN_CHECKPOINT_SHA256。两条主对比为 E3−E1、E3−E2，共用训练 seed 及 per-prompt 评测日程。缺对照无法完成完整 H4。显著性推断按题聚类。八卡训练和独立评测仍需在实验服务器验证。
 
-## 本地研究指标
+## WandB 监控
 
-合并 PR #1 后的监控修复统一了旧 `critic/*` 日志口径。`critic/score/*` 和 `critic/rewards/*` 先对每条有效回答汇总 Token 与候选维度，再做回答间统计。Advantage/Return 的均值和极值排除 padding，保留有效零值，Advantage 标准差使用总体 SD，单个有效值的 SD 为 0。旧版同名曲线使用过不同口径，比较历史运行时需注明源码版本。`actor/pg_clipfrac` 以有效候选数作分母。
-
-训练入口默认用 console。E1–E3 每个成功提交步在本地日志记录各已启用来源的 `research/pairN/8`、`weighted_reward_state_mean`，E3 同批再记录 Ensemble。#35–37 同时输出 `research/candidate_reward/*` 和 `research/state_reward/*`，各自附有效样本数。输入为原 `q×Δ` 和 Dense mask。Candidate 口径保留有效零，State 口径先对 K 求和，两者都排除 padding。 `timing_s/direct_opd_scoring` 是 Driver 的评分总时长，含计划与 RPC。 `timing_s/direct_opd_rpc/pairN_pre|post` 是各侧各 RPC wall time 的和，含 Worker 与 Driver 收包/校验。
-
-快捷入口的 E3 每 20 个成功更新步从当前训练批的有效状态中等间隔取最多 1,024 个状态。直接使用已经算好的两组原始 Top-16 Shift，记录 `research/periodic/10/mean/state_mean`（余弦）和 `research/periodic/17/total/state_mean`（Student 加权双 Active 同向概率）。#17 同时记录 `positive` 和 `negative`，#22 记录双 Active 的 Student 概率质量。日志保留各口径的有效状态数和 NA 比例，无有效状态时省略均值。该在线诊断使用 `tau=0`、`epsilon=1e-8` 并记录取值。正式机制分析的阈值继续按指标字典登记。
-
-登记训练可独立启用完整周期指标。在配置中将 `metrics_interval` 和 `metrics_max_states` 都设为已登记正整数，并填写已批准的 `tau` 与 `epsilon`。登记配置默认的两个周期参数都为 0。在线样本随当前 Student 变化，#9/#11/#14 的正式定义仍待确认。
+| 指标 | 频率与口径 |
+|---|---|
+| `implicit_reward/<teacher 或 average>/{mean,std,p1,p5,p50,p95,p99}` | 每步。汇总本批所有有效 student state 上对齐的 Top-K log-prob 差，采用未乘 student 概率的隐式 Reward。Std 使用总体标准差。 |
+| `reward_geometry/<teacher_a>__<teacher_b>/*` | 每 10 步。Cosine 和 L1 Cancellation 逐 state 计算后取均值。Centered 在各 teacher 向量内减去该 state 的候选均值。Sign Agreement 的分母为双方都非零的候选。分母为零时跳过相应观测。 |
+| `reward_geometry/across_teachers_variance` | 每 10 步。每个对齐候选在 teacher 维度上的总体方差，再对有效 state 和候选取均值。 |
+| `student/*` | 每步。Entropy 来自 student 全词表前向，KL 是对初始 student 的 sampled-token k3 估计。Policy Loss 记录实际优化目标，Gradient Norm 取裁剪前值，PPO Clip Fraction 沿用现有指标。长度与截断复用 vLLM 的生成 token 数和 `length` 结束原因。 |
+| `efficiency/*` | 每步。Forward Wall Time 含 RPC 和收包，teacher post-RL、teacher pre-RL 和初始 student 分开记录。共享 ref 只计一次。累计 GPU Hours 为训练 step wall time 乘分配 GPU 数并换算成小时，范围为 rollout 到 actor update，累计值随 checkpoint 保存。 |
+| `val/<benchmark>/{avg@32,pass@32}`、`val/samples@32` | 每次验证。用每题实际生成的 32 条结果计算，WandB 表保留逐样本预测与正误等元数据，完整生成文本保存在本地 JSONL。 |
 
 本地离线命令从 S2D-OPD 根目录运行，并使用项目 Python 环境。
 

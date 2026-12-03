@@ -20,7 +20,9 @@ import math
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from itertools import combinations
 
+import numpy as np
 import torch
 
 PENDING_DEFINITION = "PENDING_DEFINITION"
@@ -166,60 +168,85 @@ def reward_sample_metrics(reward, response_mask):
     return result
 
 
-def training_research_metrics(
-    report, rollout, tensors, *, tau, epsilon, max_states, pair_shifts=None, directional_only=False,
-):
-    """Summarize a complete score report without changing its tensors or order."""
-    mask = rollout.response_mask
-    weights = rollout.student_q[mask]
-    states, width = weights.shape
-    result = {"research/valid_states": states, "research/valid_candidates": states * width}
-    for unit, row in reward_sample_metrics(tensors["rm_scores"], mask).items():
-        for key, value in row.items():
-            if value is not None:
-                result[f"research/{unit}_reward/{key}"] = value
+def implicit_reward_metrics(teacher_rewards, average_reward, *, include_geometry=False):
+    """Summarize aligned unweighted log-ratios over valid [state, candidate] coordinates."""
+    sources = {name: reward.detach().cpu().numpy() for name, reward in teacher_rewards.items()}
+    average = average_reward.detach().cpu().numpy()
+    if average.ndim != 2 or not average.size or any(reward.shape != average.shape for reward in sources.values()):
+        raise ValueError("Expected nonempty aligned implicit rewards")
 
-    if pair_shifts is None:
-        pair_shifts = {
-            pair: torch.tensor([row[pair]["shift"] for row in report.values()], dtype=weights.dtype).view_as(weights)
-            for pair in next(iter(report.values()))
-        }
-    shifts = {f"pair{pair}": shift for pair, shift in pair_shifts.items()}
-    pair_ids = tuple(pair_shifts)
-    if len(shifts) == 2:
-        shifts["ensemble"] = tensors["delta_log_ratio"][mask]
-    for source, shift in shifts.items():
-        result[f"research/{source}/8"] = (weights * shift.abs()).sum(-1).mean().item()
-        result[f"research/{source}/weighted_reward_state_mean"] = (weights * shift).sum(-1).mean().item()
+    metrics = {}
+    percentiles = (1, 5, 50, 95, 99)
+    for name, reward in (*sources.items(), ("average", average)):
+        prefix = f"implicit_reward/{name}"
+        metrics[f"{prefix}/mean"] = float(reward.mean(dtype=np.float64))
+        metrics[f"{prefix}/std"] = float(reward.std(dtype=np.float64))
+        for percentile, value in zip(percentiles, np.percentile(reward, percentiles), strict=True):
+            metrics[f"{prefix}/p{percentile}"] = float(value)
+    if include_geometry and len(sources) > 1:
+        metrics.update(_implicit_reward_geometry(sources))
+    return metrics
 
-    if max_states and len(pair_ids) == 2:
-        values = defaultdict(list)
-        sampled = min(max_states, states)
-        for idx in (i * states // sampled for i in range(sampled)):
-            stats = state_metrics(
-                shifts["pair1"][idx], shifts["pair2"][idx], weights[idx],
-                tau=tau, epsilon=epsilon, candidate_geometry=not directional_only, directional_only=directional_only,
-            )
-            for number, value in stats.items():
-                if value == PENDING_DEFINITION or number in (38, 39, 40, 41, 42):
-                    continue
-                if isinstance(value, list):
-                    entries = {f"pair{i}": item for i, item in enumerate(value, 1)}
-                else:
-                    entries = value if isinstance(value, dict) else {"mean": value}
-                for label, item in entries.items():
-                    values[f"{number}/{label}"].append(item)
-        result["research/periodic/sampled_states"] = sampled
-        if directional_only:
-            result["research/periodic/tau"] = tau
-            result["research/periodic/epsilon"] = epsilon
-        for key, items in values.items():
-            valid = [value for value in items if value is not None]
-            result[f"research/periodic/{key}/valid_states"] = len(valid)
-            result[f"research/periodic/{key}/na_ratio"] = 1 - len(valid) / sampled
-            if valid:
-                result[f"research/periodic/{key}/state_mean"] = math.fsum(valid) / len(valid)
-    return result
+
+def _implicit_reward_geometry(sources):
+    names = tuple(sources)
+    rewards = tuple(sources.values())
+    state_count, top_k = rewards[0].shape
+    pairs = tuple(combinations(range(len(names)), 2))
+    totals = defaultdict(float)
+    counts = defaultdict(int)
+    variance_sum = 0.0
+
+    def add_ratios(key, numerator, denominator):
+        valid = denominator > 0
+        totals[key] += np.divide(numerator[valid], denominator[valid]).sum()
+        counts[key] += np.count_nonzero(valid)
+
+    for start in range(0, state_count, 4096):
+        raw = np.stack([reward[start:start + 4096] for reward in rewards]).astype(np.float64)
+        centered = raw - raw.mean(axis=-1, keepdims=True)
+        variance_sum += raw.var(axis=0).sum()
+        for i, j in pairs:
+            prefix = f"reward_geometry/{names[i]}__{names[j]}"
+            x_sign, y_sign = np.sign(raw[i]), np.sign(raw[j])
+            both_nonzero = (x_sign != 0) & (y_sign != 0)
+            key = f"{prefix}/sign_agreement_ratio"
+            totals[key] += np.count_nonzero((x_sign == y_sign) & both_nonzero)
+            counts[key] += np.count_nonzero(both_nonzero)
+            for mode, reward in (("raw", raw), ("centered", centered)):
+                x, y = reward[i], reward[j]
+                add_ratios(
+                    f"{prefix}/{mode}_cosine_similarity",
+                    (x * y).sum(axis=-1),
+                    np.linalg.norm(x, axis=-1) * np.linalg.norm(y, axis=-1),
+                )
+                absolute_total = np.abs(x).sum(axis=-1) + np.abs(y).sum(axis=-1)
+                add_ratios(
+                    f"{prefix}/{mode}_cancellation_ratio",
+                    np.maximum(absolute_total - np.abs(x + y).sum(axis=-1), 0.0),
+                    absolute_total,
+                )
+
+    metrics = {key: float(total / counts[key]) for key, total in totals.items() if counts[key]}
+    metrics["reward_geometry/across_teachers_variance"] = float(variance_sum / (state_count * top_k))
+    return metrics
+
+
+def validation_metrics_at_32(per_prompt):
+    """Summarize correctness with equal weight per prompt using the observed 32 draws."""
+    by_benchmark = defaultdict(list)
+    for (benchmark, _), mean in per_prompt.items():
+        by_benchmark[str(benchmark).lower()].append(mean)
+
+    metrics = {}
+    for benchmark, means in by_benchmark.items():
+        metrics[f"val/{benchmark}/avg@32"] = math.fsum(means) / len(means)
+        metrics[f"val/{benchmark}/pass@32"] = sum(mean > 0 for mean in means) / len(means)
+
+    aime = ("val/aime24/avg@32", "val/aime25/avg@32")
+    if all(key in metrics for key in aime):
+        metrics["val/aime24_aime25/avg@32"] = math.fsum(metrics[key] for key in aime) / len(aime)
+    return metrics
 
 
 def downstream_metrics(samples: Mapping[int, bool], sample_indices: Sequence[int]) -> dict:

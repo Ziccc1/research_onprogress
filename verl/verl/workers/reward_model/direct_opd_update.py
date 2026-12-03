@@ -192,7 +192,7 @@ class SequenceUpdateManifest:
     ranks: tuple[str, ...]
     scored_input: str
     pairs: tuple[int, ...]
-    # These receipts can only be built after validating tensor coverage for all routes.
+    # Logical pair sides attest to complete scores, including scores from shared physical routes.
     teacher_receipts: tuple[tuple[str, str], ...]
 
     def __post_init__(self):
@@ -200,7 +200,9 @@ class SequenceUpdateManifest:
         expected = [f"direct_opd_pair_{pair}_{side}" for pair in self.pairs for side in ("pre", "post")]
         if (
             not self.update_id or not self.ranks or not all(self.ranks) or len(set(self.ranks)) != len(self.ranks)
-            or not self.scored_input or self.pairs not in ((1,), (2,), (1, 2))
+            or not self.scored_input or not self.pairs
+            or any(type(pair) is not int or pair < 1 for pair in self.pairs)
+            or tuple(sorted(set(self.pairs))) != self.pairs
             or workers != expected or not all(digest for _, digest in self.teacher_receipts)
         ):
             raise ValueError("Invalid sequence update manifest")

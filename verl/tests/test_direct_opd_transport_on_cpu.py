@@ -38,12 +38,13 @@ def test_digest_matches_byte_serialization():
     assert update.dense_payload_digest(tensors, tensors.keys()) == digest.hexdigest()
 
 
-def test_routes_reuse_the_same_objects_and_preserve_exact_update(monkeypatch, tmp_path):
+@pytest.mark.parametrize("arm, expected_routes", [("E3", 4), ("E5", 6)])
+def test_routes_reuse_the_same_objects_and_preserve_exact_update(monkeypatch, tmp_path, arm, expected_routes):
     batch = student_think_batch()
     batch.batch["old_log_probs"] = torch.zeros_like(batch.batch["responses"], dtype=torch.float32)
     config = configuration.default_training_config(
         "models",
-        arm="E3",
+        arm=arm,
         student_path="student",
         dataset="train",
         prompts=2,
@@ -51,7 +52,8 @@ def test_routes_reuse_the_same_objects_and_preserve_exact_update(monkeypatch, tm
     )
     objects = {}
     receipts = {}
-    registered = {1: None, 2: None}
+    registered = {int(pair): None for pair in config["pairs"]}
+    calls = []
 
     def put(value):
         key = f"ref-{len(objects)}"
@@ -60,6 +62,7 @@ def test_routes_reuse_the_same_objects_and_preserve_exact_update(monkeypatch, tm
 
     def group(pair, side, corrupt):
         def call(shards, settings):
+            calls.append((pair, side))
             for rank, (shard, (revision, _, _)) in enumerate(zip(shards, settings, strict=True)):
                 if isinstance(shard, str):
                     shard = objects[shard]
@@ -103,12 +106,14 @@ def test_routes_reuse_the_same_objects_and_preserve_exact_update(monkeypatch, tm
         }
         runtime = training.DenseTraining(trainer, {**config, "teacher_reuse_inputs": reuse}, config)
         runtime.stop_workers = lambda: None
+        calls.clear()
         result = runtime.score(batch, registered, groups, step=1)
+        assert len(calls) == expected_routes
         return result, runtime.preparation
 
     original, prior = run(False)
     optimized, current = run(True)
-    assert len(objects) == 2  # Two ranks, four independent checkpoint routes.
+    assert len(objects) == 2  # Both ranks reuse the same inputs across physical checkpoints.
     assert prior == current
     for name in original:
         assert torch.equal(original[name], optimized[name])
