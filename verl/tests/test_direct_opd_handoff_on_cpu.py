@@ -399,6 +399,71 @@ def test_sequence_training_matches_prefix_oracle_and_shards_by_response(
         update.validate_shards(manifest, receipts[:-1])
 
 
+@pytest.mark.parametrize(
+    ("arm", "threshold", "kept"),
+    [
+        ("E3_CENTERED_COSINE_NEG02", -0.2, [[False, False], [True, False]]),
+        ("E3_CENTERED_COSINE_NEG04", -0.4, [[False, True], [True, False]]),
+    ],
+)
+def test_centered_cosine_arm_scores_full_rollout_and_binds_state_mask(arm, threshold, kept, tmp_path, monkeypatch):
+    batch = student_think_batch()
+    batch.batch["old_log_probs"] = torch.zeros_like(batch.batch["response_mask"], dtype=torch.float32)
+    config = configuration.default_training_config(
+        "models", arm=arm, student_path="student", dataset="train", prompts=2, responses=1,
+    )
+    assert tuple(config["pairs"]) == ("1", "2")
+    assert config["centered_cosine_threshold"] == threshold
+    left = torch.tensor([1.0, -1.0] + [0.0] * 14)
+    partial_conflict = torch.tensor([-1.0, 1.0, 3.0, -3.0] + [0.0] * 12)
+    shifts = {1: left.expand(3, -1) + 5, 2: torch.stack((-left, partial_conflict, left)) + 12}
+    calls = []
+
+    def score_route(_inputs, rollout, _group, *, pair, side, report, **kwargs):
+        calls.append((pair, side))
+        scores = torch.zeros_like(rollout.student_log_probs)
+        if side == "post":
+            scores[rollout.response_mask] = shifts[pair]
+        report[pair, side] = (scores, torch.zeros_like(scores, dtype=torch.uint8))
+        return scores, f"{pair}_{side}"
+
+    monkeypatch.setattr(training, "score_teacher_route", score_route)
+    trainer = SimpleNamespace(
+        actor_rollout_wg=SimpleNamespace(world_size=1),
+        config=SimpleNamespace(trainer=SimpleNamespace(default_local_dir=str(tmp_path))),
+    )
+    runtime = training.DenseTraining(trainer, config, config)
+    routes = [(pair, side) for pair in (1, 2) for side in ("pre", "post")]
+    groups = dict.fromkeys(configuration.worker_role(*route) for route in routes)
+    rollout = training.frozen_from_batch(batch, direct_ids=True)
+    original_mask = rollout.response_mask.clone()
+    tensors = runtime.score(batch, dict.fromkeys((1, 2)), groups, step=1)
+
+    assert calls == routes
+    assert tensors[update.DIRECT_OPD_LOSS_MASK].tolist() == kept
+    assert torch.equal(batch.batch["response_mask"], original_mask)
+    expected = (shifts[1] + shifts[2]) / 2
+    torch.testing.assert_close(
+        tensors["rm_scores"][rollout.response_mask], expected * rollout.student_q[rollout.response_mask],
+    )
+    assert runtime.diagnostics["training/filtered_state_ratio"] == pytest.approx((3 - sum(map(sum, kept))) / 3)
+    payload = {**batch.batch, **tensors}
+    assert runtime.preparation[0].scored_input == update.scored_payload_digest(payload)
+    del payload[update.DIRECT_OPD_LOSS_MASK]
+    assert runtime.preparation[0].scored_input != update.scored_payload_digest(payload)
+
+
+def test_centered_cosine_keeps_exact_threshold_and_constant_rows():
+    left = torch.tensor([[1.0, -1.0, 1.0, -1.0] + [0.0] * 12]).expand(3, -1)
+    right = torch.tensor([
+        [-1.0, 1.0, -1.0, 1.0, 6.0, -6.0, 3.0, -3.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 0.0, 0.0],
+        [-2.0, 2.0, -2.0, 2.0, 6.0, -6.0, 2.0, -2.0, 1.0, -1.0, 1.0, -1.0, 0.0, 0.0, 0.0, 0.0],
+        [3.0] * 16,
+    ])
+    assert metrics.centered_cosine_below(left + 5, right + 12, -0.2).tolist() == [False, True, False]
+    assert metrics.centered_cosine_below(left + 5, right + 12, -0.4).tolist() == [False, False, False]
+
+
 def test_implicit_reward_summary_and_state_centering():
     left = torch.tensor([[1.0, 2.0, 3.0]])
     right = torch.tensor([[3.0, 2.0, 1.0]])
@@ -1280,6 +1345,8 @@ def test_training_settings_bind_effective_data_selection(monkeypatch, name, chan
         "temperature",
         "missing_ref",
         "nonfinite_ref",
+        "changed_loss_mask",
+        "missing_loss_mask",
     ],
 )
 def test_actor_worker_collective_rejects_changed_loss_payload(monkeypatch, changed):
@@ -1320,6 +1387,8 @@ def test_actor_worker_collective_rejects_changed_loss_payload(monkeypatch, chang
         else sampled.clone()
         for name in (*update.SCORED_PAYLOAD_FIELDS, "advantages", "ref_log_prob")
     }
+    if changed in {"changed_loss_mask", "missing_loss_mask"}:
+        batch[update.DIRECT_OPD_LOSS_MASK] = torch.ones_like(sampled, dtype=torch.bool)
     token = ("step", "digest")
     meta = {"temperature": 1.0, "actor_kl_loss_coef": 0.2, "dense_update_token": token}
     data = SimpleNamespace(batch=batch, meta_info=meta)
@@ -1331,6 +1400,10 @@ def test_actor_worker_collective_rejects_changed_loss_payload(monkeypatch, chang
         del batch["ref_log_prob"]
     elif changed == "nonfinite_ref":
         batch["ref_log_prob"].fill_(float("nan"))
+    elif changed == "missing_loss_mask":
+        del batch[update.DIRECT_OPD_LOSS_MASK]
+    elif changed == "changed_loss_mask":
+        batch[update.DIRECT_OPD_LOSS_MASK].zero_()
     else:
         batch[changed].zero_()
     with pytest.raises(update.RecoveryRequired, match="collective rejected"):

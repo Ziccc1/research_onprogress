@@ -188,6 +188,35 @@ def implicit_reward_metrics(teacher_rewards, average_reward, *, include_geometry
     return metrics
 
 
+_REWARD_GEOMETRY_CHUNK_SIZE = 4096
+
+
+def _center_candidate_scores(scores):
+    return scores - scores.mean(axis=-1, keepdims=True)
+
+
+def _cosine_terms(left, right):
+    return (left * right).sum(axis=-1), np.linalg.norm(left, axis=-1) * np.linalg.norm(right, axis=-1)
+
+
+def centered_cosine_below(left, right, threshold):
+    """Identify valid states below a signed cosine threshold. Constant rows are kept."""
+    if left.ndim != 2 or left.shape != right.shape:
+        raise ValueError("Expected aligned Teacher rewards with shape [state, candidate]")
+    x, y = (scores.detach().cpu().numpy() for scores in (left, right))
+    filtered = np.empty(x.shape[0], dtype=bool)
+    for start in range(0, x.shape[0], _REWARD_GEOMETRY_CHUNK_SIZE):
+        rows = slice(start, start + _REWARD_GEOMETRY_CHUNK_SIZE)
+        numerator, denominator = _cosine_terms(
+            _center_candidate_scores(x[rows].astype(np.float64)),
+            _center_candidate_scores(y[rows].astype(np.float64)),
+        )
+        defined = denominator > 0
+        cosine = np.divide(numerator, denominator, out=np.zeros_like(numerator), where=defined)
+        filtered[rows] = defined & (cosine < threshold)
+    return torch.from_numpy(filtered)
+
+
 def _implicit_reward_geometry(sources):
     names = tuple(sources)
     rewards = tuple(sources.values())
@@ -202,9 +231,10 @@ def _implicit_reward_geometry(sources):
         totals[key] += np.divide(numerator[valid], denominator[valid]).sum()
         counts[key] += np.count_nonzero(valid)
 
-    for start in range(0, state_count, 4096):
-        raw = np.stack([reward[start:start + 4096] for reward in rewards]).astype(np.float64)
-        centered = raw - raw.mean(axis=-1, keepdims=True)
+    for start in range(0, state_count, _REWARD_GEOMETRY_CHUNK_SIZE):
+        rows = slice(start, start + _REWARD_GEOMETRY_CHUNK_SIZE)
+        raw = np.stack([reward[rows] for reward in rewards]).astype(np.float64)
+        centered = _center_candidate_scores(raw)
         variance_sum += raw.var(axis=0).sum()
         for i, j in pairs:
             prefix = f"reward_geometry/{names[i]}__{names[j]}"
@@ -215,11 +245,7 @@ def _implicit_reward_geometry(sources):
             counts[key] += np.count_nonzero(both_nonzero)
             for mode, reward in (("raw", raw), ("centered", centered)):
                 x, y = reward[i], reward[j]
-                add_ratios(
-                    f"{prefix}/{mode}_cosine_similarity",
-                    (x * y).sum(axis=-1),
-                    np.linalg.norm(x, axis=-1) * np.linalg.norm(y, axis=-1),
-                )
+                add_ratios(f"{prefix}/{mode}_cosine_similarity", *_cosine_terms(x, y))
                 absolute_total = np.abs(x).sum(axis=-1) + np.abs(y).sum(axis=-1)
                 add_ratios(
                     f"{prefix}/{mode}_cancellation_ratio",

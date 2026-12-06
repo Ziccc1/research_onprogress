@@ -18,6 +18,17 @@ bash scripts/Multi-Direct-OPD.sh JUSTRL_DEEPSCALER
 bash scripts/Multi-Direct-OPD.sh DEEPSCALER_DEEPMATH
 ```
 
+### JustRL + QuestA 的 Centered Cosine 过滤
+
+两组沿用 E3 的 Teacher、Student 和数据设置。在每个有效回复位置，分别对两位 Teacher 在 Student Top-16 上的 `post − pre` 向量减去各自候选均值，再计算余弦。只有 `cos < 阈值` 的位置从 Actor 的蒸馏、KL 和熵损失中排除。等于阈值或余弦未定义的有效位置保留。
+
+```bash
+bash scripts/train_centered_cosine_mask.sh -0.2
+bash scripts/train_centered_cosine_mask.sh -0.4
+```
+
+默认每组训练 300 步，每 20 步评测 AIME24/25。两组使用独立的实验名和 checkpoint 目录，默认记录到 SwanLab。`training/filtered_state_ratio` 每步记录被屏蔽的位置数除以有效回复位置总数。
+
 ## Scaling 实验
 
 | 实验 | Teacher | 每批实际评分的 checkpoint 数 |

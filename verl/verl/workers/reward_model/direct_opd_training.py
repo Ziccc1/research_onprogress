@@ -27,7 +27,7 @@ import numpy as np
 import torch
 
 from .direct_opd_config import S2D_DIRECT_IDS, teacher_score_routes, worker_role
-from .direct_opd_metrics import implicit_reward_metrics, stable_prompt_key
+from .direct_opd_metrics import centered_cosine_below, implicit_reward_metrics, stable_prompt_key
 from .direct_opd_scoring import (
     FrozenRollout,
     TeacherRPCError,
@@ -39,6 +39,7 @@ from .direct_opd_scoring import (
 from .direct_opd_sequence import FAILURE_CODES, SequenceScoringError, score_teacher_route, sequence_inputs
 from .direct_opd_update import (
     CHECKPOINT_MANIFEST,
+    DIRECT_OPD_LOSS_MASK,
     SCORED_PAYLOAD_FIELDS,
     ScoreShard,
     ScoreSlot,
@@ -48,9 +49,9 @@ from .direct_opd_update import (
     UpdateRejected,
     _hash_json,
     actor_payload_digest,
-    dense_payload_digest,
     publish_checkpoint_manifest,
     publish_initial_checkpoint,
+    scored_payload_digest,
     verify_checkpoint_manifest,
 )
 
@@ -185,6 +186,13 @@ class DenseTraining:
     def __init__(self, trainer, config, static_config, *, admission=None):
         self.trainer = trainer
         self.config = {**config, "training_seed": admission["training_seed"]} if admission else config
+        self.centered_cosine_threshold = config.get("centered_cosine_threshold")
+        if self.centered_cosine_threshold is not None and (
+            config["contract"] != S2D_DIRECT_IDS or tuple(config["pairs"]) != ("1", "2")
+            or config.get("pair_schedule") is not None
+            or not -1 <= self.centered_cosine_threshold <= 1
+        ):
+            raise ValueError("Centered cosine masking requires simultaneous Direct-ID JustRL and QuestA scoring")
         self.config_digest = _hash_json(static_config)
         self.committed_step = 0
         self.committed_tokens = 0
@@ -243,7 +251,13 @@ class DenseTraining:
             scored_input = {
                 name: tensors[name] if name in tensors else batch.batch[name] for name in SCORED_PAYLOAD_FIELDS
             }
-            self.scored_payload = dense_payload_digest(scored_input, SCORED_PAYLOAD_FIELDS)
+            if self.centered_cosine_threshold is not None:
+                filtered = centered_cosine_below(*pair_shifts.values(), threshold=self.centered_cosine_threshold)
+                loss_mask = rollout.response_mask.clone()
+                loss_mask[rollout.response_mask] = ~filtered
+                tensors[DIRECT_OPD_LOSS_MASK] = scored_input[DIRECT_OPD_LOSS_MASK] = loss_mask
+                self.diagnostics["training/filtered_state_ratio"] = filtered.sum().item() / self.pending_tokens
+            self.scored_payload = scored_payload_digest(scored_input)
             ranks = tuple(str(rank) for rank in range(self.actor.world_size))
             if direct_ids:
                 manifest = SequenceUpdateManifest(
@@ -375,7 +389,7 @@ class DenseTraining:
             scored_payload = (
                 manifest.scored_input if isinstance(manifest, SequenceUpdateManifest) else self.scored_payload
             )
-            if dense_payload_digest(batch.batch, SCORED_PAYLOAD_FIELDS) != scored_payload:
+            if scored_payload_digest(batch.batch) != scored_payload:
                 raise ValueError("Actor inputs, candidate order, mask, or rewards differ from the scored payload")
             if len(batch) % self.actor.world_size:
                 raise ValueError("Cannot partition Dense payload evenly across the Actor ranks")
