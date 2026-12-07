@@ -1,86 +1,44 @@
-# Multi-Direct-OPD
+# EIR / Multi-Direct-OPD
 
-在 Qwen3-1.7B 的 rollout 上，等权平均多组 teacher 的 post-RL 与 pre-RL log-prob 差，用于 Dense Direct-OPD 训练。
+基于 [Direct-OPD](https://arxiv.org/pdf/2607.05394) 的多 Teacher 集成隐式奖励蒸馏框架（Ensemble Implicit Reward）。项目在 `Qwen3-1.7B` 的 on-policy rollout 和 Top-16 候选 token 上，计算多个 Teacher 的 post-RL 与 pre-RL log-prob 差（隐式奖励 $\Delta = \log p_{\text{post}} - \log p_{\text{pre}}$），探索从**静态多 Teacher 集成**到基于 Reward Geometry 的**动态 Teacher Pair 选择（Dynamic EIR）**。
 
-## 双 Teacher 对照
+## 模型配置
 
-| 训练臂 | Teacher |
-|---|---|
-| `JUSTRL_DEEPSCALER` | JustRL-DeepSeek + DeepScaleR-1.5B-Preview |
-| `DEEPSCALER_DEEPMATH` | DeepScaleR-1.5B-Preview + DeepMath-1.5B |
+- **Student**：`Qwen3-1.7B`
+- **Teacher 池（共 4 个 Teacher，复用对应 Reference，物理最多评分 6 个 checkpoint）**：
+  - `1` JustRL-DeepSeek-1.5B（Ref：`DeepSeek-R1-Distill-Qwen-1.5B`）
+  - `2` QuestA-Nemotron-1.5B（Ref：`OpenMath-Nemotron-1.5B`）
+  - `3` DeepScaleR-1.5B-Preview（共用 `DeepSeek-R1-Distill-Qwen-1.5B`）
+  - `4` DeepMath-1.5B（共用 `DeepSeek-R1-Distill-Qwen-1.5B`）
 
-两臂固定 DeepScaleR，对两个 Teacher 的 log-prob 差各赋 0.5 权重。每批评分三个 checkpoint，包括共用的 DeepSeek-R1-Distill-Qwen-1.5B reference。默认使用相同的 Student 初始化、训练数据和 seed 42。两臂各有独立的实验名、日志和 checkpoint 目录。
+默认模型目录布局为 `models/<模型名>/<revision>`（可通过 `MODEL_ROOT`、`TRAIN_DATASET` 覆盖）。环境配置与数据/模型准备见 [Setup](docs/setup.md)。
 
-在项目根目录运行，两臂默认各训练 300 步，每 20 步保存 checkpoint 并评测 AIME24/25。首次评测在第 20 步，最后一次在第 300 步。
+## 实验与快速启动
 
-```bash
-bash scripts/Multi-Direct-OPD.sh JUSTRL_DEEPSCALER
-bash scripts/Multi-Direct-OPD.sh DEEPSCALER_DEEPMATH
-```
+所有默认 Direct-ID 训练均通过 `scripts/Multi-Direct-OPD.sh <ARM>` 从仓库根目录启动，默认训练 300 步、seed 42、每 20 步保存 checkpoint 并评测 AIME24/25（可用 `TOTAL_TRAINING_STEPS`、`SAVE_FREQ`、`TEST_FREQ`、`LOGGER` 覆盖）。
 
-### JustRL + QuestA 的 Centered Cosine 过滤
+| 实验系列 | 训练臂（`ARM`） | 说明 |
+|---|---|---|
+| **Dynamic EIR** | `DYNAMIC_EIR`, `DYNAMIC_EIR_MASK` | 同时挂载 4 个 Teacher，常规步仅激活 2 个；按 `TEACHER_SELECTION_INTERVAL`（默认 20）在当前训练批上探测 6 组 Pair 的 state-wise centered cosine，选择均值绝对值最小（最接近正交）的组合于下一步切换。`MASK` 版额外将激活组合中 `cos < -0.2` 位置的隐式奖励置零（保持原 loss 分母与 KL/熵项不变）。 |
+| **双 Teacher 对照** | `JUSTRL_QUESTA`, `JUSTRL_DEEPSCALER`, `JUSTRL_DEEPMATH`, `QUESTA_DEEPSCALER`, `QUESTA_DEEPMATH`, `DEEPSCALER_DEEPMATH` | 固定两两组合，等权平均隐式奖励。 |
+| **Scaling / 单 Teacher** | `E1`–`E5` | 单 Teacher 基线（`E1`/`E2`）及 2/3/4 Teacher 等权集成（`E3`/`E4`/`E5`）。 |
+| **冲突过滤 / 顺序训练** | `E3_CENTERED_COSINE_NEG02`, `E3_CENTERED_COSINE_NEG04`, `JUSTRL_THEN_QUESTA`, `QUESTA_THEN_JUSTRL` | 在 JustRL + QuestA 上按 centered cosine 阈值过滤 loss 位置，或前后半程顺序切换 Teacher。 |
 
-两组沿用 E3 的 Teacher、Student 和数据设置。在每个有效回复位置，分别对两位 Teacher 在 Student Top-16 上的 `post − pre` 向量减去各自候选均值，再计算余弦。只有 `cos < 阈值` 的位置从 Actor 的蒸馏、KL 和熵损失中排除。等于阈值或余弦未定义的有效位置保留。
-
-```bash
-bash scripts/train_centered_cosine_mask.sh -0.2
-bash scripts/train_centered_cosine_mask.sh -0.4
-```
-
-默认每组训练 300 步，每 20 步评测 AIME24/25。两组使用独立的实验名和 checkpoint 目录，默认记录到 SwanLab。`training/filtered_state_ratio` 每步记录被屏蔽的位置数除以有效回复位置总数。
-
-## Dynamic EIR
-
-在两个独立作业中从仓库根目录运行。默认每组训练 300 步，使用 SwanLab。实验名包含版本、选择间隔、训练预算和 seed。
+常用启动示例：
 
 ```bash
+# Dynamic EIR（默认 SwanLab，可通过 TEACHER_SELECTION_INTERVAL 调整探测间隔）
 bash scripts/Multi-Direct-OPD.sh DYNAMIC_EIR
 bash scripts/Multi-Direct-OPD.sh DYNAMIC_EIR_MASK
-```
 
-`TEACHER_SELECTION_INTERVAL` 对应训练参数 `teacher_selection_interval`，默认 20。例如 `TEACHER_SELECTION_INTERVAL=10 bash scripts/Multi-Direct-OPD.sh DYNAMIC_EIR`。探测步为 1、1 + interval、1 + 2 × interval，以已提交的训练步计数。验证频率独立设置。
-
-初始组合为 JustRL + QuestA。每次探测在当步的 Student rollout 和同一组 Top-16 上评分全部四位 Teacher，共用的 reference 只评分一次。在每个有效回复位置上，分别中心化两位 Teacher 的 Top-16 隐式奖励向量，再算余弦。六组中取有符号均值绝对值最小的一组，相同时按 Pair ID 升序选择。零范数位置从两个余弦均值中排除，低于阈值的比例以全部有效回复位置为分母。没有可定义余弦的组合跳过竞选，六组均无定义时沿用当前组合。
-
-探测步用原组合的等权平均奖励训练，Actor 更新成功后提交新组合，下一步生效。普通步只评分激活组合需要的 post 和 reference。Dynamic EIR + Mask 将当步训练组合中 `cos < -0.2` 的位置的整行隐式奖励置零。原 response mask 用于 loss reduction、KL 和熵，adaptive KL 的输入取置零前的加权奖励均值。断点保存下一步的激活组合和累计选择次数，恢复已提交步数后按相同周期继续探测。
-
-Pair ID 的两位数字依次指 Teacher，1 为 JustRL，2 为 QuestA，3 为 DeepScaleR，4 为 DeepMath。`dynamic_eir/active_pair_id` 为当步监督组合，探测步的 `selected_pair_id` 为下一步组合（同一前缀）。每组探测指标在 `dynamic_eir/pair_<ID>/` 下记录 `mean_centered_cosine`、`mean_absolute_centered_cosine`、`fraction_below_neg02` 和 `selection_frequency`。探测步还记录各组的 `mean_euclidean_distance`，即先对每个有效 state 的两个原始 Top-16 隐式奖励向量求欧氏距离，再对 state 等权平均。此指标仅用于监控。选择频率为累计被选次数除以已提交探测次数，同时按 Teacher 记录。Mask 版逐步记录 `dynamic_eir/mask_ratio`。
-
-## Scaling 实验
-
-| 实验 | Teacher | 每批实际评分的 checkpoint 数 |
-|---|---|---:|
-| E3 | JustRL-DeepSeek + QuestA-Nemotron | 4 |
-| E4 | E3 + DeepScaleR-1.5B-Preview | 5 |
-| E5 | E4 + DeepMath-1.5B | 6 |
-
-JustRL、DeepScaleR 和 DeepMath 共用 DeepSeek-R1-Distill-Qwen-1.5B，每批只评分一次。QuestA 使用自己的 OpenMath-Nemotron-1.5B。可通过 `training/teacher_scoring_checkpoint_count` 核对上表。 [DeepScaleR](https://huggingface.co/agentica-org/DeepScaleR-1.5B-Preview) · [DeepMath](https://huggingface.co/zwhe99/DeepMath-1.5B)
-
-E3–E5 默认也训练 300 步，每 20 步保存并评测 AIME24/25。可用 `TOTAL_TRAINING_STEPS`、`SAVE_FREQ` 和 `TEST_FREQ` 覆盖默认值。
-
-```bash
+# 静态双 Teacher / Scaling 对照
 bash scripts/Multi-Direct-OPD.sh E3
-bash scripts/Multi-Direct-OPD.sh E4
-bash scripts/Multi-Direct-OPD.sh E5
+bash scripts/Multi-Direct-OPD.sh JUSTRL_DEEPSCALER
 ```
 
-## 模型与脚本
+## 评测与文档
 
-沿用 E3 的模型与训练数据。使用默认布局 `models/<模型名>/<revision>`，或设置 `MODEL_ROOT` 和 `TRAIN_DATASET`。新模型可以按以下命令下载。已有环境与数据准备见 [Setup](docs/setup.md)。
+- **权重导出与独立评测**：`scripts/convert_fsdp_to_hf.sh` 导出 HF 权重，`scripts/eval.sh` / `scripts/eval_beyondaime.sh` 运行留出集评测（AIME26、HMMT、BeyondAIME）。
+- **详细文档**：[环境与数据准备](docs/setup.md) · [训练运行手册与指标口径](docs/TRAINING_RUNBOOK.md) · [方法规范](research/METHOD_SPECIFICATION.md) · [指标字典](docs/METRIC_DICTIONARY.md)
 
-```bash
-deepscaler_rev=e3f524ce413a296b4d388e7560dd5c82c1c56725
-deepmath_rev=e234ce1e7ca64e982a586e97c3411e2f75da9068
-hf download agentica-org/DeepScaleR-1.5B-Preview --revision "$deepscaler_rev" \
-  --local-dir "${MODEL_ROOT:-models}/DeepScaleR-1.5B-Preview/$deepscaler_rev"
-hf download zwhe99/DeepMath-1.5B --revision "$deepmath_rev" \
-  --local-dir "${MODEL_ROOT:-models}/DeepMath-1.5B/$deepmath_rev"
-```
-
-- `scripts/Multi-Direct-OPD.sh` 启动默认 Direct-ID 训练，支持 E1–E5、双 Teacher 对照和两个顺序训练实验。
-- `scripts/direct_opd_train.sh` 启动登记版 E1–E3。配置与复现命令见 [运行手册](docs/TRAINING_RUNBOOK.md)。
-- `scripts/convert_fsdp_to_hf.sh` 导出 checkpoint，`scripts/eval.sh` 运行独立评测。
-
-训练与评测默认记录到 WandB。Reward 分布、Student 和效率指标每步记录，Reward Geometry 每 10 步记录。验证保留 `avg@32`、`pass@32` 和逐样本结果。 [指标口径](docs/TRAINING_RUNBOOK.md#wandb-监控)
-
-项目基于 Direct-OPD 与 S2D-OPD。 [Direct-OPD](https://github.com/BytedTsinghua-SIA/Direct-OPD) · [S2D-OPD](https://github.com/Luli3220/S2D-OPD) · [许可证](LICENSE)
+项目基于 [Direct-OPD](https://github.com/BytedTsinghua-SIA/Direct-OPD) 与 [S2D-OPD](https://github.com/Luli3220/S2D-OPD) 构建，详见 [LICENSE](LICENSE)。
