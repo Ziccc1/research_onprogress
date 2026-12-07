@@ -24,7 +24,7 @@ case "$EVALUATION_SPLIT" in
   heldout)
     : "${EVALUATION_FROZEN_CHECKPOINT:?Set the previously selected checkpoint path}"
     : "${EVALUATION_FROZEN_CHECKPOINT_SHA256:?Set the registered SHA-256 of the selected checkpoint snapshot}"
-    export TEST_DATASET=${TEST_DATASET:-"['${REPO_ROOT}/eval/aime26.parquet','${REPO_ROOT}/eval/hmmt_nov_2025.parquet','${REPO_ROOT}/eval/hmmt_feb_2026.parquet']"}
+    export TEST_DATASET=${TEST_DATASET:-"['${REPO_ROOT}/eval/aime26.parquet','${REPO_ROOT}/eval/hmmt_nov_2025.parquet','${REPO_ROOT}/eval/hmmt_feb_2026.parquet','${REPO_ROOT}/eval/beyondaime.parquet']"}
     ;;
   *) echo "Invalid evaluation split" >&2; exit 2 ;;
 esac
