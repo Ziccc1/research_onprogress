@@ -143,6 +143,9 @@ fi
 if [ -n "${DIRECT_OPD_TRAINING_ARM:-}" ]; then
   DIRECT_OPD_OVERRIDES+=(+direct_opd_training_arm="${DIRECT_OPD_TRAINING_ARM}")
 fi
+if [[ "${DIRECT_OPD_TRAINING_ARM:-}" == DYNAMIC_EIR* ]]; then
+  DIRECT_OPD_OVERRIDES+=(+teacher_selection_interval="${TEACHER_SELECTION_INTERVAL:-20}")
+fi
 if [ -n "${VAL_AT_END:-}" ]; then
   DIRECT_OPD_OVERRIDES+=(+trainer.val_at_end="${VAL_AT_END}")
 fi

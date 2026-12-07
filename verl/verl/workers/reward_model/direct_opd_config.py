@@ -25,6 +25,8 @@ CENTERED_COSINE_THRESHOLDS = {"E3_CENTERED_COSINE_NEG02": -0.2, "E3_CENTERED_COS
 DEFAULT_TRAINING_PAIRS = TRAINING_PAIRS | {
     "E4": ("1", "2", "3"),
     "E5": ("1", "2", "3", "4"),
+    "DYNAMIC_EIR": ("1", "2", "3", "4"),
+    "DYNAMIC_EIR_MASK": ("1", "2", "3", "4"),
     "JUSTRL_DEEPSCALER": ("1", "3"),
     "DEEPSCALER_DEEPMATH": ("3", "4"),
 } | dict.fromkeys(CENTERED_COSINE_THRESHOLDS, TRAINING_PAIRS["E3"])
@@ -56,7 +58,9 @@ def teacher_score_routes(config):
     return routes
 
 
-def default_training_config(model_root, *, arm, student_path, dataset, prompts, responses):
+def default_training_config(
+    model_root, *, arm, student_path, dataset, prompts, responses, teacher_selection_interval=20,
+):
     """Use the default snapshots without reading an experiment manifest."""
     order = SEQUENTIAL_PAIR_ORDERS.get(arm)
     pair_ids = DEFAULT_TRAINING_PAIRS.get(arm) if order is None else TRAINING_PAIRS["E3"]
@@ -94,6 +98,11 @@ def default_training_config(model_root, *, arm, student_path, dataset, prompts, 
         "teacher_forward_token_budget": 8192,
         "teacher_logit_chunk_size": 64,
     }
+    if arm in ("DYNAMIC_EIR", "DYNAMIC_EIR_MASK"):
+        if type(teacher_selection_interval) is not int or teacher_selection_interval < 1:
+            raise ValueError("teacher_selection_interval must be a positive integer")
+        config["teacher_selection_interval"] = teacher_selection_interval
+        config["dynamic_reward_mask"] = arm == "DYNAMIC_EIR_MASK"
     if order is not None:
         config["pair_schedule"] = ((150, order[0]), (300, order[1]))
     if arm in CENTERED_COSINE_THRESHOLDS:

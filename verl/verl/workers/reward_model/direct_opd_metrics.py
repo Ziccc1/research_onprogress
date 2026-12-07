@@ -199,22 +199,34 @@ def _cosine_terms(left, right):
     return (left * right).sum(axis=-1), np.linalg.norm(left, axis=-1) * np.linalg.norm(right, axis=-1)
 
 
-def centered_cosine_below(left, right, threshold):
-    """Identify valid states below a signed cosine threshold. Constant rows are kept."""
+def state_centered_cosines(left, right):
+    """One signed cosine per valid state, NaN for a zero-norm centered vector."""
     if left.ndim != 2 or left.shape != right.shape:
         raise ValueError("Expected aligned Teacher rewards with shape [state, candidate]")
     x, y = (scores.detach().cpu().numpy() for scores in (left, right))
-    filtered = np.empty(x.shape[0], dtype=bool)
+    cosines = np.full(x.shape[0], np.nan, dtype=np.float64)
     for start in range(0, x.shape[0], _REWARD_GEOMETRY_CHUNK_SIZE):
         rows = slice(start, start + _REWARD_GEOMETRY_CHUNK_SIZE)
         numerator, denominator = _cosine_terms(
             _center_candidate_scores(x[rows].astype(np.float64)),
             _center_candidate_scores(y[rows].astype(np.float64)),
         )
-        defined = denominator > 0
-        cosine = np.divide(numerator, denominator, out=np.zeros_like(numerator), where=defined)
-        filtered[rows] = defined & (cosine < threshold)
-    return torch.from_numpy(filtered)
+        np.divide(numerator, denominator, out=cosines[rows], where=denominator > 0)
+    return cosines
+
+
+def mean_euclidean_distance(left, right):
+    """Mean state-wise L2 distance between the original Top-K implicit rewards."""
+    distance_sum = 0.0
+    for start in range(0, len(left), _REWARD_GEOMETRY_CHUNK_SIZE):
+        rows = slice(start, start + _REWARD_GEOMETRY_CHUNK_SIZE)
+        diff = left[rows].double() - right[rows].double()
+        distance_sum += torch.linalg.vector_norm(diff, dim=-1).sum().item()
+    return distance_sum / len(left)
+
+
+def centered_cosine_below(left, right, threshold):
+    return torch.from_numpy(state_centered_cosines(left, right) < threshold)
 
 
 def _implicit_reward_geometry(sources):

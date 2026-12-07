@@ -5,12 +5,12 @@ if [ "$#" -gt 1 ]; then
   printf '%s\n' 'Usage: bash scripts/Multi-Direct-OPD.sh [ARM]' \
     'Arms: E1 E2 E3 E4 E5 JUSTRL_DEEPSCALER DEEPSCALER_DEEPMATH' \
     '      JUSTRL_THEN_QUESTA QUESTA_THEN_JUSTRL' \
-    '      E3_CENTERED_COSINE_NEG02 E3_CENTERED_COSINE_NEG04' >&2
+    '      E3_CENTERED_COSINE_NEG02 E3_CENTERED_COSINE_NEG04 DYNAMIC_EIR DYNAMIC_EIR_MASK' >&2
   exit 2
 fi
 case "${1:-E3}" in
   E1|E2|E3|E4|E5|JUSTRL_DEEPSCALER|DEEPSCALER_DEEPMATH|JUSTRL_THEN_QUESTA|QUESTA_THEN_JUSTRL|\
-  E3_CENTERED_COSINE_NEG02|E3_CENTERED_COSINE_NEG04)
+  E3_CENTERED_COSINE_NEG02|E3_CENTERED_COSINE_NEG04|DYNAMIC_EIR|DYNAMIC_EIR_MASK)
     export DIRECT_OPD_TRAINING_ARM="${1:-E3}" ;;
   *) printf '%s\n' "Unknown Direct-OPD training arm: $1" >&2; exit 2 ;;
 esac
@@ -30,6 +30,11 @@ if [[ "$DIRECT_OPD_TRAINING_ARM" == E4 || "$DIRECT_OPD_TRAINING_ARM" == E5 ]]; t
   default_experiment_name="direct_opd_${DIRECT_OPD_TRAINING_ARM}_scale${TOTAL_TRAINING_STEPS}_seed${ROLLOUT_SEED}"
 else
   default_experiment_name="direct_opd_${DIRECT_OPD_TRAINING_ARM}_default_seed${ROLLOUT_SEED}"
+fi
+if [[ "$DIRECT_OPD_TRAINING_ARM" == DYNAMIC_EIR* ]]; then
+  export TEACHER_SELECTION_INTERVAL="${TEACHER_SELECTION_INTERVAL:-20}"
+  default_experiment_name="direct_opd_${DIRECT_OPD_TRAINING_ARM}_i${TEACHER_SELECTION_INTERVAL}_steps${TOTAL_TRAINING_STEPS}_seed${ROLLOUT_SEED}"
+  export LOGGER=${LOGGER:-"['console', 'swanlab']"}
 fi
 export EXPERIMENT_NAME="${EXPERIMENT_NAME:-$default_experiment_name}"
 export JS_TOKEN_FILTER_ENABLED=False TOKEN_SELECTION_SCORE=divergence TOP_K_STRATEGY=only_stu LOG_PROB_TOP_K=16

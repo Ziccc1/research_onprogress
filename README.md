@@ -29,6 +29,23 @@ bash scripts/train_centered_cosine_mask.sh -0.4
 
 默认每组训练 300 步，每 20 步评测 AIME24/25。两组使用独立的实验名和 checkpoint 目录，默认记录到 SwanLab。`training/filtered_state_ratio` 每步记录被屏蔽的位置数除以有效回复位置总数。
 
+## Dynamic EIR
+
+在两个独立作业中从仓库根目录运行。默认每组训练 300 步，使用 SwanLab。实验名包含版本、选择间隔、训练预算和 seed。
+
+```bash
+bash scripts/Multi-Direct-OPD.sh DYNAMIC_EIR
+bash scripts/Multi-Direct-OPD.sh DYNAMIC_EIR_MASK
+```
+
+`TEACHER_SELECTION_INTERVAL` 对应训练参数 `teacher_selection_interval`，默认 20。例如 `TEACHER_SELECTION_INTERVAL=10 bash scripts/Multi-Direct-OPD.sh DYNAMIC_EIR`。探测步为 1、1 + interval、1 + 2 × interval，以已提交的训练步计数。验证频率独立设置。
+
+初始组合为 JustRL + QuestA。每次探测在当步的 Student rollout 和同一组 Top-16 上评分全部四位 Teacher，共用的 reference 只评分一次。在每个有效回复位置上，分别中心化两位 Teacher 的 Top-16 隐式奖励向量，再算余弦。六组中取有符号均值绝对值最小的一组，相同时按 Pair ID 升序选择。零范数位置从两个余弦均值中排除，低于阈值的比例以全部有效回复位置为分母。没有可定义余弦的组合跳过竞选，六组均无定义时沿用当前组合。
+
+探测步用原组合的等权平均奖励训练，Actor 更新成功后提交新组合，下一步生效。普通步只评分激活组合需要的 post 和 reference。Dynamic EIR + Mask 将当步训练组合中 `cos < -0.2` 的位置的整行隐式奖励置零。原 response mask 用于 loss reduction、KL 和熵，adaptive KL 的输入取置零前的加权奖励均值。断点保存下一步的激活组合和累计选择次数，恢复已提交步数后按相同周期继续探测。
+
+Pair ID 的两位数字依次指 Teacher，1 为 JustRL，2 为 QuestA，3 为 DeepScaleR，4 为 DeepMath。`dynamic_eir/active_pair_id` 为当步监督组合，探测步的 `selected_pair_id` 为下一步组合（同一前缀）。每组探测指标在 `dynamic_eir/pair_<ID>/` 下记录 `mean_centered_cosine`、`mean_absolute_centered_cosine`、`fraction_below_neg02` 和 `selection_frequency`。探测步还记录各组的 `mean_euclidean_distance`，即先对每个有效 state 的两个原始 Top-16 隐式奖励向量求欧氏距离，再对 state 等权平均。此指标仅用于监控。选择频率为累计被选次数除以已提交探测次数，同时按 Teacher 记录。Mask 版逐步记录 `dynamic_eir/mask_ratio`。
+
 ## Scaling 实验
 
 | 实验 | Teacher | 每批实际评分的 checkpoint 数 |

@@ -18,6 +18,7 @@ import json
 import os
 import random
 import warnings
+from itertools import combinations
 from math import isfinite
 from pathlib import Path
 from time import monotonic
@@ -27,7 +28,13 @@ import numpy as np
 import torch
 
 from .direct_opd_config import S2D_DIRECT_IDS, teacher_score_routes, worker_role
-from .direct_opd_metrics import centered_cosine_below, implicit_reward_metrics, stable_prompt_key
+from .direct_opd_metrics import (
+    centered_cosine_below,
+    implicit_reward_metrics,
+    mean_euclidean_distance,
+    stable_prompt_key,
+    state_centered_cosines,
+)
 from .direct_opd_scoring import (
     FrozenRollout,
     TeacherRPCError,
@@ -182,6 +189,82 @@ def write_failed_batch(root, step, rollout, report, exc, *, required_pairs, sequ
         _write(stream, {"kind": "terminal", "status": "failed", "step": step, "error": str(exc)})
 
 
+class DynamicTeacherSelection:
+    """Probe the training rollout and publish the new pair only after the Actor commits."""
+
+    pairs = tuple(combinations((1, 2, 3, 4), 2))
+
+    def __init__(self, interval):
+        if type(interval) is not int or interval < 1:
+            raise ValueError("teacher_selection_interval must be a positive integer")
+        self.interval = interval
+        self.active = (1, 2)
+        self.pending = None
+        self.counts = dict.fromkeys(self.pairs, 0)
+
+    def is_probe(self, step):
+        return (step - 1) % self.interval == 0
+
+    @staticmethod
+    def pair_id(pair):
+        return 10 * pair[0] + pair[1]
+
+    def evaluate(self, shifts, step, mask_enabled, metrics):
+        self.pending = None
+        metrics["dynamic_eir/active_pair_id"] = self.pair_id(self.active)
+        candidates = {}
+        filtered = None
+        probe = self.is_probe(step)
+        if not probe and not mask_enabled:
+            return None
+        pairs = self.pairs if probe else (self.active,)
+        for pair in pairs:
+            cosines = state_centered_cosines(shifts[pair[0]], shifts[pair[1]])
+            below = cosines < -0.2
+            if pair == self.active and mask_enabled:
+                filtered = torch.from_numpy(below)
+                metrics["dynamic_eir/mask_ratio"] = float(below.mean())
+            if probe:
+                defined = cosines[np.isfinite(cosines)]
+                mean = float(defined.mean()) if defined.size else float("nan")
+                prefix = f"dynamic_eir/pair_{self.pair_id(pair)}"
+                metrics[f"{prefix}/mean_euclidean_distance"] = mean_euclidean_distance(shifts[pair[0]], shifts[pair[1]])
+                metrics[f"{prefix}/mean_centered_cosine"] = mean
+                metrics[f"{prefix}/mean_absolute_centered_cosine"] = (
+                    float(np.abs(defined).mean()) if defined.size else float("nan")
+                )
+                metrics[f"{prefix}/fraction_below_neg02"] = float(below.mean())
+                if defined.size:
+                    candidates[pair] = abs(mean)
+        if probe:
+            self.pending = min(candidates, key=candidates.get) if candidates else self.active
+            metrics["dynamic_eir/selected_pair_id"] = self.pair_id(self.pending)
+        return filtered
+
+    def commit(self, metrics):
+        if self.pending is None:
+            return
+        self.active = self.pending
+        self.pending = None
+        self.counts[self.active] += 1
+        probes = sum(self.counts.values())
+        for pair, count in self.counts.items():
+            metrics[f"dynamic_eir/pair_{self.pair_id(pair)}/selection_frequency"] = count / probes
+        for teacher in (1, 2, 3, 4):
+            count = sum(n for pair, n in self.counts.items() if teacher in pair)
+            metrics[f"dynamic_eir/teacher_{teacher}/selection_frequency"] = count / probes
+
+    def restore(self, state, step):
+        active, counts = state["active"], state["counts"]
+        probes = (step + self.interval - 1) // self.interval
+        if (active not in self.pairs or counts.keys() != self.counts.keys()
+                or any(type(n) is not int or n < 0 for n in counts.values())
+                or sum(counts.values()) != probes or (probes and not counts[active])
+                or (not probes and active != (1, 2))):
+            raise ValueError("Invalid Dynamic EIR selection checkpoint")
+        self.active, self.counts, self.pending = active, counts, None
+
+
 class DenseTraining:
     def __init__(self, trainer, config, static_config, *, admission=None):
         self.trainer = trainer
@@ -193,6 +276,12 @@ class DenseTraining:
             or not -1 <= self.centered_cosine_threshold <= 1
         ):
             raise ValueError("Centered cosine masking requires simultaneous Direct-ID JustRL and QuestA scoring")
+        self.selection = None
+        if "teacher_selection_interval" in config:
+            if (config["contract"] != S2D_DIRECT_IDS or set(config["pairs"]) != {"1", "2", "3", "4"}
+                    or config.get("pair_schedule") is not None):
+                raise ValueError("Dynamic EIR requires all four Direct-ID Teachers")
+            self.selection = DynamicTeacherSelection(config["teacher_selection_interval"])
         self.config_digest = _hash_json(static_config)
         self.committed_step = 0
         self.committed_tokens = 0
@@ -222,6 +311,8 @@ class DenseTraining:
                 warnings.warn(f"Could not stop a Dense worker after update {update_id}: {exc}", stacklevel=2)
 
     def teacher_pairs_for_step(self, resources, step):
+        if self.selection is not None:
+            return self.selection.active
         schedule = self.config.get("pair_schedule")
         if schedule is None:
             return tuple(sorted(resources))
@@ -236,13 +327,36 @@ class DenseTraining:
         sequence_report, pair_shifts, rpc_seconds = {}, None, {}
         direct_ids = self.config.get("contract") == S2D_DIRECT_IDS
         try:
+            if self.selection is not None and step != self.committed_step + 1:
+                raise ValueError("Dynamic EIR probe step must follow the committed training step")
             active_pairs = self.teacher_pairs_for_step(resources, step)
+            scored_pairs = tuple(sorted(resources)) if self.selection and self.selection.is_probe(step) else active_pairs
             rollout = frozen_from_batch(batch, direct_ids=direct_ids)
             self.pending_tokens = int(rollout.response_mask.sum().item())
             if direct_ids:
-                tensors, pair_shifts, shards = self.score_sequences(
-                    rollout, teacher_groups, sequence_report, rpc_seconds, active_pairs,
+                pair_shifts, shards = self.score_sequences(
+                    rollout, teacher_groups, sequence_report, rpc_seconds, scored_pairs,
                 )
+                values = [pair_shifts[pair] for pair in active_pairs]
+                combined = values[0]
+                if len(values) > 1:
+                    combined = combined / len(values)
+                    for shift in values[1:]:
+                        combined.add_(shift / len(values))
+                tensors = dense_reward_from_shifts(rollout, combined)
+                if self.selection is not None:
+                    filtered = self.selection.evaluate(
+                        pair_shifts, step, self.config["dynamic_reward_mask"], self.diagnostics,
+                    )
+                    if filtered is not None:
+                        valid = rollout.response_mask
+                        self.diagnostics["dynamic_eir/unmasked_weighted_reward_mean"] = (
+                            tensors["rm_scores"][valid].mean().item()
+                        )
+                        zero_reward = torch.zeros_like(valid)
+                        zero_reward[valid] = filtered
+                        tensors["delta_log_ratio"][zero_reward] = 0
+                        tensors["rm_scores"][zero_reward] = 0
             else:
                 scorer = configured_scorer(self.config, teacher_groups, self.stop_workers)
                 score_rollout(rollout, resources, scorer, self.config, report=report)
@@ -261,7 +375,7 @@ class DenseTraining:
             ranks = tuple(str(rank) for rank in range(self.actor.world_size))
             if direct_ids:
                 manifest = SequenceUpdateManifest(
-                    str(step), ranks, self.scored_payload, active_pairs, shards,
+                    str(step), ranks, self.scored_payload, scored_pairs, shards,
                 )
             else:
                 manifest, shards = prepare_update(report, scorer.routes, step, ranks)
@@ -271,7 +385,7 @@ class DenseTraining:
             if rollout is not None:
                 try:
                     write_failed_batch(
-                        self.checkpoint_root, step, rollout, report, exc, required_pairs=active_pairs,
+                        self.checkpoint_root, step, rollout, report, exc, required_pairs=scored_pairs,
                         sequence_report=sequence_report,
                     )
                 except OSError as log_error:
@@ -332,7 +446,7 @@ class DenseTraining:
                 diagnostics["student/truncation_ratio"] = known.count("length") / len(known)
         return diagnostics
 
-    def score_sequences(self, rollout, groups, report, rpc_seconds, active_pairs):
+    def score_sequences(self, rollout, groups, report, rpc_seconds, scored_pairs):
         import ray
 
         inputs = sequence_inputs(rollout, self.config["max_input_tokens"])
@@ -340,7 +454,7 @@ class DenseTraining:
         routes = teacher_score_routes(self.config)
         route_digests = {}
         receipts, shifts = [], {}
-        for pair in active_pairs:
+        for pair in scored_pairs:
             for side in ("pre", "post"):
                 route = routes[pair, side]
                 if route not in route_digests:
@@ -359,13 +473,7 @@ class DenseTraining:
             if not shift.isfinite().all():
                 raise SequenceScoringError(pair, None, "NONFINITE_SHIFT", "Pre/Post difference overflowed")
             shifts[pair] = shift
-        values = list(shifts.values())
-        combined = values[0]
-        if len(values) > 1:
-            combined = combined / len(values)
-            for shift in values[1:]:
-                combined.add_(shift / len(values))
-        return dense_reward_from_shifts(rollout, combined), shifts, tuple(receipts)
+        return shifts, tuple(receipts)
 
     def update_actor(self, batch, step):
         import ray
@@ -404,6 +512,8 @@ class DenseTraining:
             return tuple(wait(self.actor.dense_update_receipt(*token), deadline))
 
         coordinator.execute(prepare=lambda *_: shards, vote=vote, apply=apply, stop_group=self.stop_workers)
+        if self.selection is not None:
+            self.selection.commit(self.diagnostics)
         self.coordinator = coordinator
         self.committed_step = step
         self.committed_tokens += self.pending_tokens
@@ -459,6 +569,8 @@ class DenseTraining:
                 "numpy_rng": np.random.get_state(),
                 "torch_rng": torch.get_rng_state(),
             }
+            if self.selection is not None:
+                state["dynamic_eir"] = {"active": self.selection.active, "counts": self.selection.counts}
             torch.save(state, root / "driver.pt")
             if step == 0:
                 publish_initial_checkpoint(root, self.checkpoint_files(), config_digest=self.config_digest)
@@ -500,6 +612,8 @@ class DenseTraining:
             if payload["committed_step"] != step:
                 raise ValueError("Checkpoint step and manifest disagree")
             state = torch.load(root / "driver.pt", map_location="cpu", weights_only=False)
+            if self.selection is not None:
+                self.selection.restore(state["dynamic_eir"], step)
             ray.get(self.actor.load_dense_checkpoint(str(root / "actor")), timeout=self.config["checkpoint_timeout"])
             data = torch.load(root / "data.pt", map_location="cpu", weights_only=False)
             self.trainer.train_dataloader.load_state_dict(data)
