@@ -214,6 +214,13 @@ EVALUATION_SPLIT=heldout bash scripts/eval.sh /path/to/model
 
 The launcher uses the training validation path with `VAL_ONLY=True` and generates 32 responses per problem. A `TEST_DATASET` override must match the files and order in the registered split.
 
+To evaluate BeyondAIME on its own, pass the local Hugging Face checkpoint directory to the standalone launcher. It saves the generated evaluation manifest alongside the run outputs and reports `val/beyondaime/avg@32` and `val/beyondaime/pass@32` through the same evaluation path. It defaults to seed 42. Set `EVALUATION_SEED` to match the earlier run when comparing results.
+
+```bash
+LOGGER="['console','swanlab']" EXPERIMENT_NAME=my_checkpoint_beyondaime \
+  bash scripts/eval_beyondaime.sh /path/to/model
+```
+
 ## Notes
 
 - `LOGGER="['console']"` disables W&B logging.
