@@ -786,6 +786,7 @@ class RayPPOTrainer:
                     default_model_root, arm=arm, student_path=student_path,
                     dataset=datasets[0], prompts=prompts, responses=rollout.n,
                     teacher_selection_interval=self.config.get("teacher_selection_interval", 20),
+                    soft_pair_tau=self.config.get("soft_pair_tau", 0.2),
                 )
             else:
                 self.direct_opd_arm_config = read_config(config_path, arm=arm)

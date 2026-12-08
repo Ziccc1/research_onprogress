@@ -40,7 +40,7 @@ TOKEN_SELECTION_SCORE=${TOKEN_SELECTION_SCORE:-divergence}
 TOKEN_MASK_SCOPE=${TOKEN_MASK_SCOPE:-both}
 JS_TOKEN_FILTER_ENABLED=${JS_TOKEN_FILTER_ENABLED:-False}
 DEFAULT_EXPERIMENT_NAME=justrl_qwen3_1p7b_dense
-if [[ "${JS_TOKEN_FILTER_ENABLED,,}" == true ]]; then
+if [[ "${JS_TOKEN_FILTER_ENABLED}" == [Tt][Rr][Uu][Ee] ]]; then
   DEFAULT_EXPERIMENT_NAME=justrl_qwen3_1p7b_js_${JS_LADDER_SPLIT}_kl
   if [ "${TOKEN_SELECTION_SCORE}" != "divergence" ] || [ "${TOKEN_MASK_SCOPE}" != "both" ]; then
     DEFAULT_EXPERIMENT_NAME=${DEFAULT_EXPERIMENT_NAME}_${TOKEN_SELECTION_SCORE}_${TOKEN_MASK_SCOPE}
@@ -142,6 +142,13 @@ if [ -n "${DIRECT_OPD_DEFAULT_MODEL_ROOT:-}" ]; then
 fi
 if [ -n "${DIRECT_OPD_TRAINING_ARM:-}" ]; then
   DIRECT_OPD_OVERRIDES+=(+direct_opd_training_arm="${DIRECT_OPD_TRAINING_ARM}")
+fi
+if [[ "${DIRECT_OPD_TRAINING_ARM:-}" == *TOKENWISE_EIR ]]; then
+  DIRECT_OPD_OVERRIDES+=("hydra.run.dir=${OUTPUTS_DIR}/hydra")
+  export SWANLAB_LOG_DIR="${SWANLAB_LOG_DIR:-${OUTPUTS_DIR}/swanlog}"
+fi
+if [[ "${DIRECT_OPD_TRAINING_ARM:-}" == SOFT_TOKENWISE_EIR ]]; then
+  DIRECT_OPD_OVERRIDES+=(+soft_pair_tau="${SOFT_PAIR_TAU:-0.2}")
 fi
 if [[ "${DIRECT_OPD_TRAINING_ARM:-}" == DYNAMIC_EIR* ]]; then
   DIRECT_OPD_OVERRIDES+=(+teacher_selection_interval="${TEACHER_SELECTION_INTERVAL:-20}")

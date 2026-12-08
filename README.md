@@ -20,6 +20,9 @@
 | 实验系列 | 训练臂（`ARM`） | 说明 |
 |---|---|---|
 | **Dynamic EIR** | `DYNAMIC_EIR`, `DYNAMIC_EIR_MASK` | 同时挂载 4 个 Teacher，常规步仅激活 2 个；按 `TEACHER_SELECTION_INTERVAL`（默认 20）在当前训练批上探测 6 组 Pair 的 state-wise centered cosine，选择均值绝对值最小（最接近正交）的组合于下一步切换。`MASK` 版额外将激活组合中 `cos < -0.2` 位置的隐式奖励置零（保持原 loss 分母与 KL/熵项不变）。 |
+| **逐位置 Random 对照** | `RANDOM_TOKENWISE_EIR` | 将当前训练 batch 的 Local Pair 标签在有效位置间随机打乱，精确匹配当批 Pair 和教师用量。随机排列由训练 seed 和全局步数决定。 |
+| **逐位置 Soft EIR** | `SOFT_TOKENWISE_EIR` | 每个有效位置用 `softmax(-abs(centered cosine) / τ)` 对六组原始 Pair 平均奖励加权。余弦未定义的 Pair 权重为零，六组均无定义时取均匀权重。 |
+| **逐位置 EIR** | `TOKENWISE_EIR` | 每步评分四个 Teacher，在每个有效回复位置选取 Centered Cosine 绝对值最小的 Pair，当步等权平均其原始 Top-16 隐式奖励。并列取最小 Pair ID，六组均无定义时回退至 JustRL + QuestA。 |
 | **双 Teacher 对照** | `JUSTRL_QUESTA`, `JUSTRL_DEEPSCALER`, `JUSTRL_DEEPMATH`, `QUESTA_DEEPSCALER`, `QUESTA_DEEPMATH`, `DEEPSCALER_DEEPMATH` | 固定两两组合，等权平均隐式奖励。 |
 | **Scaling / 单 Teacher** | `E1`–`E5` | 单 Teacher 基线（`E1`/`E2`）及 2/3/4 Teacher 等权集成（`E3`/`E4`/`E5`）。 |
 | **冲突过滤 / 顺序训练** | `E3_CENTERED_COSINE_NEG02`, `E3_CENTERED_COSINE_NEG04`, `JUSTRL_THEN_QUESTA`, `QUESTA_THEN_JUSTRL` | 在 JustRL + QuestA 上按 centered cosine 阈值过滤 loss 位置，或前后半程顺序切换 Teacher。 |
@@ -30,6 +33,14 @@
 # Dynamic EIR（默认 SwanLab，可通过 TEACHER_SELECTION_INTERVAL 调整探测间隔）
 bash scripts/Multi-Direct-OPD.sh DYNAMIC_EIR
 bash scripts/Multi-Direct-OPD.sh DYNAMIC_EIR_MASK
+
+# 逐位置 EIR（SwanLab 每步记录各 Pair 占有效位置的比例）
+bash scripts/train_tokenwise_eir.sh
+
+# Random、Soft 0.1 和 Soft 0.3 各自放在独立的 8 卡节点
+bash scripts/train_random_tokenwise_eir.sh
+SOFT_PAIR_TAU=0.1 bash scripts/train_soft_tokenwise_eir.sh
+SOFT_PAIR_TAU=0.3 bash scripts/train_soft_tokenwise_eir.sh
 
 # 静态双 Teacher / Scaling 对照
 bash scripts/Multi-Direct-OPD.sh E3

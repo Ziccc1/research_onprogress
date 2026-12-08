@@ -265,6 +265,66 @@ class DynamicTeacherSelection:
         self.active, self.counts, self.pending = active, counts, None
 
 
+def tokenwise_pair_reward(shifts, metrics, *, shuffle_rng=None):
+    """Choose local pairs, optionally permuting their assignments among valid states."""
+    pairs = DynamicTeacherSelection.pairs
+    best = np.full(len(shifts[1]), np.inf)
+    # Pair 12 also serves as the fallback for states with six undefined cosines.
+    selected = np.zeros(len(best), dtype=np.int8)
+    for index, (left, right) in enumerate(pairs):
+        distance = np.abs(state_centered_cosines(shifts[left], shifts[right]))
+        better = distance < best
+        selected[better] = index
+        best[better] = distance[better]
+
+    if shuffle_rng is not None:
+        shuffle_rng.shuffle(selected)
+
+    combined = torch.empty_like(shifts[1])
+    for index, (left, right) in enumerate(pairs):
+        rows = torch.from_numpy(selected == index)
+        combined[rows] = shifts[left][rows] * 0.5 + shifts[right][rows] * 0.5
+        pair_id = DynamicTeacherSelection.pair_id((left, right))
+        metrics[f"tokenwise_eir/pair_{pair_id}/selection_frequency"] = rows.sum().item() / len(best)
+    metrics["tokenwise_eir/undefined_fraction"] = float(np.isinf(best).mean())
+    return combined
+
+
+def soft_tokenwise_pair_reward(shifts, tau, metrics):
+    """Mix the six raw pair rewards with a separate Gibbs distribution per state."""
+    pairs = DynamicTeacherSelection.pairs
+    combined = torch.empty_like(shifts[1])
+    totals = np.zeros(len(pairs))
+    undefined_count = 0
+    for start in range(0, len(combined), 4096):
+        rows = slice(start, start + 4096)
+        distances = np.column_stack([
+            np.abs(state_centered_cosines(shifts[i][rows], shifts[j][rows])) for i, j in pairs
+        ])
+        distances[~np.isfinite(distances)] = np.inf
+        undefined = np.isinf(distances).all(axis=1)
+        undefined_count += int(undefined.sum())
+        distances[undefined] = 0.0  # Equal pair weights if all directions are undefined.
+        distances -= distances.min(axis=1, keepdims=True)
+        with np.errstate(over="ignore", under="ignore"):
+            weights = np.exp(-distances / tau)
+        weights /= weights.sum(axis=1, keepdims=True)
+        totals += weights.sum(axis=0)
+
+        # Each teacher contributes half the weight of every pair that contains it.
+        reward = torch.zeros_like(combined[rows], dtype=torch.float64)
+        for teacher, shift in shifts.items():
+            columns = [k for k, pair in enumerate(pairs) if teacher in pair]
+            coefficient = torch.from_numpy(0.5 * weights[:, columns].sum(axis=1))
+            reward.addcmul_(shift[rows], coefficient[:, None])
+        combined[rows] = reward
+    for pair, total in zip(pairs, totals, strict=True):
+        pair_id = DynamicTeacherSelection.pair_id(pair)
+        metrics[f"soft_tokenwise_eir/pair_{pair_id}/mean_weight"] = float(total / len(combined))
+    metrics["soft_tokenwise_eir/undefined_fraction"] = undefined_count / len(combined)
+    return combined
+
+
 class DenseTraining:
     def __init__(self, trainer, config, static_config, *, admission=None):
         self.trainer = trainer
@@ -337,12 +397,21 @@ class DenseTraining:
                 pair_shifts, shards = self.score_sequences(
                     rollout, teacher_groups, sequence_report, rpc_seconds, scored_pairs,
                 )
-                values = [pair_shifts[pair] for pair in active_pairs]
-                combined = values[0]
-                if len(values) > 1:
-                    combined = combined / len(values)
-                    for shift in values[1:]:
-                        combined.add_(shift / len(values))
+                if "soft_pair_tau" in self.config:
+                    combined = soft_tokenwise_pair_reward(pair_shifts, self.config["soft_pair_tau"], self.diagnostics)
+                elif self.config.get("tokenwise_pair_selection"):
+                    rng = None
+                    if self.config.get("shuffle_tokenwise_pairs"):
+                        seed = self.config.get("training_seed", 42) % (2**32)
+                        rng = np.random.default_rng([seed, step])
+                    combined = tokenwise_pair_reward(pair_shifts, self.diagnostics, shuffle_rng=rng)
+                else:
+                    values = [pair_shifts[pair] for pair in active_pairs]
+                    combined = values[0]
+                    if len(values) > 1:
+                        combined = combined / len(values)
+                        for shift in values[1:]:
+                            combined.add_(shift / len(values))
                 tensors = dense_reward_from_shifts(rollout, combined)
                 if self.selection is not None:
                     filtered = self.selection.evaluate(

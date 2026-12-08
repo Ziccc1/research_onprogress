@@ -25,6 +25,9 @@ CENTERED_COSINE_THRESHOLDS = {"E3_CENTERED_COSINE_NEG02": -0.2, "E3_CENTERED_COS
 DEFAULT_TRAINING_PAIRS = TRAINING_PAIRS | {
     "E4": ("1", "2", "3"),
     "E5": ("1", "2", "3", "4"),
+    "SOFT_TOKENWISE_EIR": ("1", "2", "3", "4"),
+    "TOKENWISE_EIR": ("1", "2", "3", "4"),
+    "RANDOM_TOKENWISE_EIR": ("1", "2", "3", "4"),
     "DYNAMIC_EIR": ("1", "2", "3", "4"),
     "DYNAMIC_EIR_MASK": ("1", "2", "3", "4"),
     "JUSTRL_QUESTA": TRAINING_PAIRS["E3"],
@@ -63,7 +66,7 @@ def teacher_score_routes(config):
 
 
 def default_training_config(
-    model_root, *, arm, student_path, dataset, prompts, responses, teacher_selection_interval=20,
+    model_root, *, arm, student_path, dataset, prompts, responses, teacher_selection_interval=20, soft_pair_tau=0.2,
 ):
     """Use the default snapshots without reading an experiment manifest."""
     order = SEQUENTIAL_PAIR_ORDERS.get(arm)
@@ -102,6 +105,14 @@ def default_training_config(
         "teacher_forward_token_budget": 8192,
         "teacher_logit_chunk_size": 64,
     }
+    if arm == "SOFT_TOKENWISE_EIR":
+        if type(soft_pair_tau) not in (int, float) or not math.isfinite(soft_pair_tau) or soft_pair_tau <= 0:
+            raise ValueError("soft_pair_tau must be a finite positive number")
+        config["soft_pair_tau"] = float(soft_pair_tau)
+    if arm in ("TOKENWISE_EIR", "RANDOM_TOKENWISE_EIR"):
+        config["tokenwise_pair_selection"] = True
+    if arm == "RANDOM_TOKENWISE_EIR":
+        config["shuffle_tokenwise_pairs"] = True
     if arm in ("DYNAMIC_EIR", "DYNAMIC_EIR_MASK"):
         if type(teacher_selection_interval) is not int or teacher_selection_interval < 1:
             raise ValueError("teacher_selection_interval must be a positive integer")

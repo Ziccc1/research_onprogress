@@ -1694,3 +1694,93 @@ def test_dynamic_eir_ranks_absolute_signed_mean_before_taking_absolute_state_cos
     assert metrics["dynamic_eir/pair_12/mean_absolute_centered_cosine"] == pytest.approx(1)
     assert metrics["dynamic_eir/pair_13/mean_absolute_centered_cosine"] < 0.8
     assert metrics["dynamic_eir/selected_pair_id"] == 12
+
+
+@pytest.mark.parametrize(("arm", "tau"), [
+    ("TOKENWISE_EIR", 0.2), ("RANDOM_TOKENWISE_EIR", 0.2),
+    ("SOFT_TOKENWISE_EIR", 0.1), ("SOFT_TOKENWISE_EIR", 0.3),
+])
+def test_tokenwise_eir_selects_per_state_and_uses_raw_rewards(tmp_path, monkeypatch, arm, tau):
+    config = configuration.default_training_config(
+        "models", arm=arm, student_path="student", dataset="train", prompts=2, responses=1, soft_pair_tau=tau,
+    )
+    trainer = SimpleNamespace(
+        actor_rollout_wg=SimpleNamespace(world_size=1),
+        config=SimpleNamespace(trainer=SimpleNamespace(default_local_dir=str(tmp_path))),
+    )
+    a = torch.tensor([1., -1.] + [0.] * 14)
+    b = torch.tensor([0., 0., 1., -1.] + [0.] * 12)
+    z = torch.zeros_like(a)
+    shifts = {
+        1: torch.stack((a, a + b, z)) + 2, 2: torch.stack((b, a + b, z)) - 5,
+        3: torch.stack((-a, a, z)) + 7, 4: torch.stack((a + b, b, z)) + 11,
+    }
+    calls = []
+
+    def score_route(_inputs, rollout, _group, *, pair, side, report, **kwargs):
+        calls.append((pair, side))
+        scores = torch.zeros_like(rollout.student_log_probs)
+        if side == "post":
+            scores[rollout.response_mask] = shifts[pair]
+        report[pair, side] = (scores, torch.zeros_like(scores, dtype=torch.uint8))
+        return scores, f"{pair}_{side}"
+
+    monkeypatch.setattr(training, "score_teacher_route", score_route)
+    batch = student_think_batch()
+    batch.batch["old_log_probs"] = torch.zeros(2, 2)
+    rollout = training.frozen_from_batch(batch, direct_ids=True)
+    mask = rollout.response_mask
+    resources = dict.fromkeys(int(i) for i in config["pairs"])
+    routes = set(configuration.teacher_score_routes(config).values())
+    groups = dict.fromkeys(configuration.worker_role(*route) for route in routes)
+    run = training.DenseTraining(trainer, config, config)
+    for step in (1, 2):
+        calls.clear()
+        result = run.score(batch, resources, groups, step)
+        assert len(calls) == len(set(calls)) == 6
+        assert {i for i, side in calls if side == "post"} == {1, 2, 3, 4}
+        if arm != "SOFT_TOKENWISE_EIR":
+            choices = [(1, 2), (3, 4), (1, 2)]
+            if arm == "RANDOM_TOKENWISE_EIR":
+                order = np.random.default_rng([42, step]).permutation(len(choices))
+                choices = [choices[i] for i in order]
+                if step == 1:
+                    assert choices != [(1, 2), (3, 4), (1, 2)]
+            expected = torch.stack([(shifts[i][t] + shifts[j][t]) / 2 for t, (i, j) in enumerate(choices)])
+            assert run.diagnostics["tokenwise_eir/pair_12/selection_frequency"] == pytest.approx(2 / 3)
+            assert run.diagnostics["tokenwise_eir/pair_34/selection_frequency"] == pytest.approx(1 / 3)
+            assert run.diagnostics["tokenwise_eir/undefined_fraction"] == pytest.approx(1 / 3)
+        else:
+            assert config["soft_pair_tau"] == tau
+            pairs = list(combinations(shifts, 2))
+            centered = {i: x - x.mean(dim=-1, keepdim=True) for i, x in shifts.items()}
+            cosines = torch.stack([
+                torch.nn.functional.cosine_similarity(centered[i], centered[j]) for i, j in pairs
+            ], dim=-1)
+            weights = torch.softmax(-cosines.abs() / tau, dim=-1)
+            expected = sum(weights[:, k:k+1] * (shifts[i] + shifts[j]) / 2 for k, (i, j) in enumerate(pairs))
+            assert run.diagnostics["soft_tokenwise_eir/undefined_fraction"] == pytest.approx(1 / 3)
+            for k, (i, j) in enumerate(pairs):
+                assert run.diagnostics[f"soft_tokenwise_eir/pair_{i}{j}/mean_weight"] == pytest.approx(
+                    weights[:, k].mean().item()
+                )
+        torch.testing.assert_close(result["delta_log_ratio"][mask], expected)
+        torch.testing.assert_close(result["rm_scores"][mask], expected * rollout.student_q[mask])
+        assert not result["rm_scores"][~mask].any()
+
+
+def test_soft_pair_temperature_and_partial_undefined():
+    kwargs = dict(arm="SOFT_TOKENWISE_EIR", student_path="student", dataset="train", prompts=2, responses=1)
+    for tau in (0, -1, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="soft_pair_tau"):
+            configuration.default_training_config("models", soft_pair_tau=tau, **kwargs)
+    a = torch.tensor([[1., -1., 0., 0.]])
+    b = torch.tensor([[0., 0., 1., -1.]])
+    shifts = {1: a + 5, 2: b - 2, 3: a + b + 8, 4: torch.full_like(a, 100)}
+    metrics = {}
+    result = training.soft_tokenwise_pair_reward(shifts, 1e-300, metrics)
+    torch.testing.assert_close(result, (shifts[1] + shifts[2]) / 2)
+    assert metrics["soft_tokenwise_eir/pair_12/mean_weight"] == 1.0
+    result = training.soft_tokenwise_pair_reward(shifts, 1e20, metrics)
+    torch.testing.assert_close(result, (shifts[1] + shifts[2] + shifts[3]) / 3)
+    assert metrics["soft_tokenwise_eir/pair_14/mean_weight"] == 0.0
