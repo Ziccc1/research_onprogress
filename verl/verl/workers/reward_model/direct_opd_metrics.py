@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Offline Direct-OPD research metrics. No metric participates in training."""
+"""Geometry and research metrics for Direct-OPD rewards."""
 
 import hashlib
 import json
@@ -24,6 +24,8 @@ from itertools import combinations
 
 import numpy as np
 import torch
+
+from .direct_opd_config import EIR_THREE_TEACHERS
 
 PENDING_DEFINITION = "PENDING_DEFINITION"
 PENDING = frozenset({9, 11, 14, 32, 33, 34, 35, 36, 37, 38, 39, 41, 42})
@@ -189,6 +191,87 @@ def implicit_reward_metrics(teacher_rewards, average_reward, *, include_geometry
 
 
 _REWARD_GEOMETRY_CHUNK_SIZE = 4096
+_EIR_GEOMETRY_MIN_NORM = 1e-6
+_EIR_PAIRS = tuple(combinations(map(int, EIR_THREE_TEACHERS), 2))
+_EIR_GEOMETRY_FIELDS = (
+    "centered_cosine", "angle_a_deg", "angle_b_deg", "absolute_angle_difference_deg",
+    "reward_norm_a", "reward_norm_b", "averaged_reward_norm",
+)
+
+
+def three_teacher_eir_reward(shifts, average, *, select):
+    """Compute FP32 pair geometry and return the raw training reward and batch totals."""
+    totals = Counter(state_count=len(average))
+    reward = average.clone() if select else average
+    eps = _EIR_GEOMETRY_MIN_NORM
+    for start in range(0, len(average), _REWARD_GEOMETRY_CHUNK_SIZE):
+        end = start + _REWARD_GEOMETRY_CHUNK_SIZE
+        reward_chunk = reward[start:end]
+        raw = {teacher: scores[start:end].float() for teacher, scores in shifts.items()}
+        centered = {teacher: _center_candidate_scores(scores) for teacher, scores in raw.items()}
+        norms = {teacher: scores.norm(dim=-1) for teacher, scores in centered.items()}
+        unit = {teacher: scores / norms[teacher].clamp_min(eps)[:, None] for teacher, scores in centered.items()}
+        pair_values, pair_valid = [], []
+        for a, b in _EIR_PAIRS:
+            merged = 0.5 * centered[a] + 0.5 * centered[b]
+            merged_norm = merged.norm(dim=-1)
+            merged_unit = merged / merged_norm.clamp_min(eps)[:, None]
+            cosine = (unit[a] * unit[b]).sum(dim=-1).clamp(-1, 1)
+            angle_a = torch.rad2deg((merged_unit * unit[a]).sum(dim=-1).clamp(-1, 1).acos())
+            angle_b = torch.rad2deg((merged_unit * unit[b]).sum(dim=-1).clamp(-1, 1).acos())
+            values = torch.stack((
+                cosine, angle_a, angle_b, (angle_a - angle_b).abs(), norms[a], norms[b], merged_norm,
+            ), dim=-1)
+            valid = (values[:, 4:] > eps).all(dim=-1) & values.isfinite().all(dim=-1)
+            pair_values.append(values)
+            pair_valid.append(valid)
+
+        if select:
+            valid = torch.stack(pair_valid, dim=1)
+            costs = torch.stack([values[:, 3] for values in pair_values], dim=1)
+            # argmin returns the first minimum in the fixed ascending Pair ID order.
+            chosen = costs.masked_fill(~valid, torch.inf).argmin(dim=1)
+            fallback = ~valid.any(dim=1)
+            totals["fallback_count"] += fallback.sum().item()
+
+        for index, ((a, b), values, valid) in enumerate(zip(_EIR_PAIRS, pair_values, pair_valid, strict=True)):
+            prefix = f"pair_{a}{b}"
+            groups = {"all": valid}
+            if select:
+                selected = (chosen == index) & ~fallback
+                groups["selected"] = selected
+                reward_chunk[selected] = 0.5 * raw[a][selected] + 0.5 * raw[b][selected]
+            for scope, mask in groups.items():
+                totals[f"{prefix}/{scope}_count"] += mask.sum().item()
+                sums = values[mask].sum(dim=0, dtype=torch.float64).tolist()
+                for field, value in zip(_EIR_GEOMETRY_FIELDS, sums, strict=True):
+                    totals[f"{prefix}/{scope}_sum_{field}"] += value
+    return reward, totals
+
+
+def summarize_three_teacher_geometry(totals, *, select):
+    """Summarize observations from state-weighted counts and sums."""
+    state_count = totals.get("state_count", 0)
+    summary = {"state_count": state_count, "pairs": {}}
+    if select:
+        fallback = totals.get("fallback_count", 0)
+        summary.update(fallback_count=fallback, fallback_ratio=fallback / state_count if state_count else None)
+    for a, b in _EIR_PAIRS:
+        prefix = f"pair_{a}{b}"
+        valid = totals.get(f"{prefix}/all_count", 0)
+        pair = {
+            "valid_count": valid,
+            "invalid_geometry_ratio": (state_count - valid) / state_count if state_count else None,
+        }
+        for scope in ("all", "selected") if select else ("all",):
+            count = totals.get(f"{prefix}/{scope}_count", 0)
+            if scope == "selected":
+                pair.update(selected_count=count, selection_ratio=count / state_count if state_count else None)
+            sums = {field: totals.get(f"{prefix}/{scope}_sum_{field}", 0.0) for field in _EIR_GEOMETRY_FIELDS}
+            pair[f"{scope}_sums"] = sums
+            pair.update({f"{scope}_mean_{field}": value / count if count else None for field, value in sums.items()})
+        summary["pairs"][f"{a}{b}"] = pair
+    return summary
 
 
 def _center_candidate_scores(scores):

@@ -18,6 +18,7 @@ import json
 import os
 import random
 import warnings
+from collections import Counter
 from itertools import combinations
 from math import isfinite
 from pathlib import Path
@@ -27,13 +28,15 @@ from uuid import uuid4
 import numpy as np
 import torch
 
-from .direct_opd_config import S2D_DIRECT_IDS, teacher_score_routes, worker_role
+from .direct_opd_config import EIR_THREE_TEACHERS, S2D_DIRECT_IDS, teacher_score_routes, worker_role
 from .direct_opd_metrics import (
     centered_cosine_below,
     implicit_reward_metrics,
     mean_euclidean_distance,
     stable_prompt_key,
     state_centered_cosines,
+    summarize_three_teacher_geometry,
+    three_teacher_eir_reward,
 )
 from .direct_opd_scoring import (
     FrozenRollout,
@@ -68,6 +71,7 @@ TEACHER_NAMES = {
     "DeepScaleR-1.5B-Preview": "deepscaler",
     "DeepMath-1.5B": "deepmath",
 }
+EIR_PAIR_SUMMARY = "eir_pair_summary.json"
 
 
 def frozen_from_batch(batch, *, direct_ids=False):
@@ -329,6 +333,15 @@ class DenseTraining:
     def __init__(self, trainer, config, static_config, *, admission=None):
         self.trainer = trainer
         self.config = {**config, "training_seed": admission["training_seed"]} if admission else config
+        self.eir_mode = config.get("eir_three_teacher_mode")
+        if self.eir_mode is not None and (
+            self.eir_mode not in {"average", "angle"} or config["contract"] != S2D_DIRECT_IDS
+            or set(config["pairs"]) != set(EIR_THREE_TEACHERS)
+        ):
+            raise ValueError("Three-teacher EIR requires Direct-ID JustRL, QuestA and DeepMath")
+        self.eir_totals = Counter()
+        self.eir_window = Counter()
+        self.pending_eir_geometry = None
         self.centered_cosine_threshold = config.get("centered_cosine_threshold")
         if self.centered_cosine_threshold is not None and (
             config["contract"] != S2D_DIRECT_IDS or tuple(config["pairs"]) != ("1", "2")
@@ -383,6 +396,7 @@ class DenseTraining:
     def score(self, batch, resources, teacher_groups, step):
         self.preparation = None
         self.diagnostics = {}
+        self.pending_eir_geometry = None
         scorer, rollout, report = None, None, {}
         sequence_report, pair_shifts, rpc_seconds = {}, None, {}
         direct_ids = self.config.get("contract") == S2D_DIRECT_IDS
@@ -412,6 +426,10 @@ class DenseTraining:
                         combined = combined / len(values)
                         for shift in values[1:]:
                             combined.add_(shift / len(values))
+                if self.eir_mode is not None:
+                    combined, self.pending_eir_geometry = three_teacher_eir_reward(
+                        pair_shifts, combined, select=self.eir_mode == "angle",
+                    )
                 tensors = dense_reward_from_shifts(rollout, combined)
                 if self.selection is not None:
                     filtered = self.selection.evaluate(
@@ -583,6 +601,19 @@ class DenseTraining:
         coordinator.execute(prepare=lambda *_: shards, vote=vote, apply=apply, stop_group=self.stop_workers)
         if self.selection is not None:
             self.selection.commit(self.diagnostics)
+        if self.pending_eir_geometry is not None:
+            self.eir_totals.update(self.pending_eir_geometry)
+            self.eir_window.update(self.pending_eir_geometry)
+            self.pending_eir_geometry = None
+            if step % 10 == 0:
+                summary = summarize_three_teacher_geometry(self.eir_window, select=self.eir_mode == "angle")
+                for pair_id, values in summary.pop("pairs").items():
+                    self.diagnostics.update({
+                        f"eir_3/pair_{pair_id}/{key}": value
+                        for key, value in values.items() if isinstance(value, (int, float))
+                    })
+                self.diagnostics.update({f"eir_3/{key}": value for key, value in summary.items() if value is not None})
+                self.eir_window.clear()
         self.coordinator = coordinator
         self.committed_step = step
         self.committed_tokens += self.pending_tokens
@@ -606,6 +637,7 @@ class DenseTraining:
         return (
             "driver.pt",
             "data.pt",
+            *((EIR_PAIR_SUMMARY,) if self.eir_mode is not None else ()),
             *(
                 f"actor/{kind}_world_size_{n}_rank_{rank}.pt"
                 for rank in range(n)
@@ -640,6 +672,13 @@ class DenseTraining:
             }
             if self.selection is not None:
                 state["dynamic_eir"] = {"active": self.selection.active, "counts": self.selection.counts}
+            if self.eir_mode is not None:
+                state["eir_geometry"] = {"total": dict(self.eir_totals), "window": dict(self.eir_window)}
+                summary = summarize_three_teacher_geometry(self.eir_totals, select=self.eir_mode == "angle")
+                summary.update(step=step, mode=self.eir_mode)
+                (root / EIR_PAIR_SUMMARY).write_text(
+                    json.dumps(summary, indent=2, allow_nan=False) + "\n", encoding="utf-8",
+                )
             torch.save(state, root / "driver.pt")
             if step == 0:
                 publish_initial_checkpoint(root, self.checkpoint_files(), config_digest=self.config_digest)
@@ -683,6 +722,9 @@ class DenseTraining:
             state = torch.load(root / "driver.pt", map_location="cpu", weights_only=False)
             if self.selection is not None:
                 self.selection.restore(state["dynamic_eir"], step)
+            if self.eir_mode is not None:
+                self.eir_totals = Counter(state["eir_geometry"]["total"])
+                self.eir_window = Counter(state["eir_geometry"]["window"])
             ray.get(self.actor.load_dense_checkpoint(str(root / "actor")), timeout=self.config["checkpoint_timeout"])
             data = torch.load(root / "data.pt", map_location="cpu", weights_only=False)
             self.trainer.train_dataloader.load_state_dict(data)

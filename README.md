@@ -19,6 +19,7 @@
 
 | 实验系列 | 训练臂（`ARM`） | 说明 |
 |---|---|---|
+| **三 Teacher EIR** | `EIR_AVG_3`, `EIR_ANGLE` | JustRL、QuestA、DeepMath 每步评分。Avg-3 等权平均三份原始奖励。Angle 逐位置选择融合向量与两位教师的绝对夹角差最小的 Pair，再平均两份原始奖励。 |
 | **Dynamic EIR** | `DYNAMIC_EIR`, `DYNAMIC_EIR_MASK` | 同时挂载 4 个 Teacher，常规步仅激活 2 个；按 `TEACHER_SELECTION_INTERVAL`（默认 20）在当前训练批上探测 6 组 Pair 的 state-wise centered cosine，选择均值绝对值最小（最接近正交）的组合于下一步切换。`MASK` 版额外将激活组合中 `cos < -0.2` 位置的隐式奖励置零（保持原 loss 分母与 KL/熵项不变）。 |
 | **逐位置 Random 对照** | `RANDOM_TOKENWISE_EIR` | 将当前训练 batch 的 Local Pair 标签在有效位置间随机打乱，精确匹配当批 Pair 和教师用量。随机排列由训练 seed 和全局步数决定。 |
 | **逐位置 Soft EIR** | `SOFT_TOKENWISE_EIR` | 每个有效位置用 `softmax(-abs(centered cosine) / τ)` 对六组原始 Pair 平均奖励加权。余弦未定义的 Pair 权重为零，六组均无定义时取均匀权重。 |
@@ -30,6 +31,10 @@
 常用启动示例：
 
 ```bash
+# JustRL、QuestA、DeepMath 三教师实验
+bash scripts/Multi-Direct-OPD.sh EIR_AVG_3
+bash scripts/Multi-Direct-OPD.sh EIR_ANGLE
+
 # Dynamic EIR（默认 SwanLab，可通过 TEACHER_SELECTION_INTERVAL 调整探测间隔）
 bash scripts/Multi-Direct-OPD.sh DYNAMIC_EIR
 bash scripts/Multi-Direct-OPD.sh DYNAMIC_EIR_MASK
@@ -46,6 +51,12 @@ SOFT_PAIR_TAU=0.3 bash scripts/train_soft_tokenwise_eir.sh
 bash scripts/Multi-Direct-OPD.sh E3
 bash scripts/Multi-Direct-OPD.sh JUSTRL_DEEPSCALER
 ```
+
+### 三教师几何统计
+
+Angle 在 Student Top-16 上逐位置计算 FP32 几何量，余弦截断到 `[-1, 1]` 后求夹角，记录单位为度。任一教师的中心化奖励范数或中心化融合向量的范数不超过 `1e-6` 时，该 Pair 在该位置无效。并列时取最小 Pair ID，三组全无效时使用三教师原始奖励均值。
+
+SwanLab 在 `eir_3/pair_{12,14,24}/` 下每 10 步记录当窗口的整体均值、有效计数和无效率。Angle 还记录选中位置的均值、选中数和选中比例，以及 `eir_3/fallback_ratio`。选中、无效及回退比例以全部有效回复位置为分母。整体均值以该 Pair 几何有效的位置为分母，选中均值以该 Pair 的选中位置为分母。每个 checkpoint 内的 `eir_pair_summary.json` 保存到该步为止的累计计数、总和和均值，续跑时累计接续。
 
 ## 评测与文档
 

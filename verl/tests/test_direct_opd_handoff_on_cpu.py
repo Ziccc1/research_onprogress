@@ -1784,3 +1784,133 @@ def test_soft_pair_temperature_and_partial_undefined():
     result = training.soft_tokenwise_pair_reward(shifts, 1e20, metrics)
     torch.testing.assert_close(result, (shifts[1] + shifts[2] + shifts[3]) / 3)
     assert metrics["soft_tokenwise_eir/pair_14/mean_weight"] == 0.0
+
+
+@pytest.mark.parametrize(("arm", "select"), [("EIR_AVG_3", False), ("EIR_ANGLE", True)])
+def test_three_teacher_eir_scores_and_restores_committed_geometry(arm, select, tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "ray", SimpleNamespace(get=lambda refs, timeout: refs))
+    config = configuration.default_training_config(
+        "models", arm=arm, student_path="student", dataset="train", prompts=2, responses=1,
+    )
+    config.update(update_timeout=3, checkpoint_timeout=3)
+    assert tuple(config["pairs"]) == ("1", "2", "4")
+    trainer = SimpleNamespace(
+        actor_rollout_wg=MockActors(),
+        config=SimpleNamespace(
+            trainer=SimpleNamespace(default_local_dir=tmp_path),
+            actor_rollout_ref=SimpleNamespace(actor=SimpleNamespace(kl_loss_coef=0.3)),
+        ),
+        train_dataloader=SimpleNamespace(state_dict=lambda: {}, load_state_dict=lambda _: None),
+    )
+    a = torch.tensor([1., -1.] + [0.] * 14)
+    b = torch.tensor([0., 0., 1., -1.] + [0.] * 12)
+    shifts = {
+        1: torch.stack((a, torch.zeros_like(a), a)) + 2,
+        2: torch.stack((3 * b, a, -a)) + 7,
+        4: torch.stack((b, b, a * 1e-7)) - 0.25,
+    }
+    average = torch.stack(tuple(shifts.values())).mean(dim=0)
+    expected = average.clone()
+    if select:
+        expected[0] = (shifts[1][0] + shifts[4][0]) / 2
+        expected[1] = (shifts[2][1] + shifts[4][1]) / 2
+    calls = []
+    resources = dict.fromkeys(map(int, config["pairs"]))
+    routes = set(configuration.teacher_score_routes(config).values())
+    groups = dict.fromkeys(configuration.worker_role(*route) for route in routes)
+
+    def score_route(_inputs, rollout, _group, *, pair, side, report, **kwargs):
+        calls.append((pair, side))
+        scores = torch.zeros_like(rollout.student_log_probs)
+        if side == "post":
+            scores[rollout.response_mask] = shifts[pair]
+        report[pair, side] = (scores, torch.zeros_like(scores, dtype=torch.uint8))
+        return scores, f"{pair}_{side}"
+
+    monkeypatch.setattr(training, "score_teacher_route", score_route)
+
+    class Batch(SimpleNamespace):
+        def __len__(self):
+            return len(self.batch["responses"])
+
+        def chunk(self, count):
+            return [
+                SimpleNamespace(batch={k: v[i:i + 1] for k, v in self.batch.items()}, meta_info=self.meta_info)
+                for i in range(count)
+            ]
+
+    run = training.DenseTraining(trainer, config, config)
+    run.stop_workers = lambda: None
+    run.restore()
+    for step in range(1, 12):
+        batch = Batch(**vars(student_think_batch()), meta_info={"temperature": 1.0, "actor_kl_loss_coef": 0.3})
+        batch.batch.update(old_log_probs=torch.zeros(2, 2), ref_log_prob=torch.zeros(2, 2))
+        rollout = training.frozen_from_batch(batch, direct_ids=True)
+        mask = rollout.response_mask
+        calls.clear()
+        result = run.score(batch, resources, groups, step)
+        assert set(calls) == routes and len(calls) == 5
+        assert {i for i, side in calls if side == "post"} == {1, 2, 4}
+        torch.testing.assert_close(result["delta_log_ratio"][mask], expected)
+        torch.testing.assert_close(result["rm_scores"][mask], expected * rollout.student_q[mask])
+        assert not result["rm_scores"][~mask].any()
+        assert update.DIRECT_OPD_LOSS_MASK not in result
+        batch.batch.update(result, advantages=result["rm_scores"])
+        if step == 1:
+            run.actor.fail_vote = True
+            with pytest.raises(update.UpdateRejected):
+                run.update_actor(batch, step)
+            assert not run.eir_totals
+            run.actor.fail_vote = False
+            run.score(batch, resources, groups, step)
+        run.update_actor(batch, step)
+        prefix = "eir_3/pair_14/"
+        if step == 10:
+            assert run.diagnostics["eir_3/state_count"] == 30
+            assert run.diagnostics[prefix + "valid_count"] == 10
+            assert run.diagnostics[prefix + "all_mean_centered_cosine"] == pytest.approx(0)
+            assert run.diagnostics[prefix + "invalid_geometry_ratio"] == pytest.approx(2 / 3)
+            if select:
+                assert run.diagnostics["eir_3/fallback_ratio"] == pytest.approx(1 / 3)
+                assert run.diagnostics[prefix + "selected_count"] == 10
+                assert run.diagnostics[prefix + "selection_ratio"] == pytest.approx(1 / 3)
+                assert run.diagnostics[prefix + "selected_mean_angle_a_deg"] == pytest.approx(45)
+                assert run.diagnostics[prefix + "selected_mean_angle_b_deg"] == pytest.approx(45)
+                assert run.diagnostics[prefix + "selected_mean_absolute_angle_difference_deg"] == pytest.approx(0)
+                assert run.diagnostics[prefix + "selected_mean_reward_norm_a"] == pytest.approx(math.sqrt(2))
+                assert run.diagnostics[prefix + "selected_mean_reward_norm_b"] == pytest.approx(math.sqrt(2))
+                assert run.diagnostics[prefix + "selected_mean_averaged_reward_norm"] == pytest.approx(1)
+            else:
+                eir_keys = [key for key in run.diagnostics if key.startswith("eir_3/")]
+                assert not any("selected" in key or "fallback" in key for key in eir_keys)
+        else:
+            assert not any(k.startswith("eir_3/") for k in run.diagnostics)
+        if step == 7:
+            run.save(step)
+            trainer.actor_rollout_wg = MockActors()
+            run = training.DenseTraining(trainer, config, config)
+            run.restore()
+            assert run.committed_step == 7
+            assert run.eir_totals["state_count"] == run.eir_window["state_count"] == 21
+
+    run.save(11)
+    summary = json.loads((tmp_path / "global_step_11" / training.EIR_PAIR_SUMMARY).read_text())
+    assert summary["state_count"] == 33 and summary["step"] == 11
+    assert set(summary["pairs"]) == {"12", "14", "24"}
+    assert summary["pairs"]["14"]["valid_count"] == 11
+    if select:
+        assert summary["fallback_count"] == summary["pairs"]["14"]["selected_count"] == 11
+        assert summary["pairs"]["14"]["selected_sums"]["averaged_reward_norm"] == pytest.approx(11)
+    else:
+        assert "fallback_count" not in summary and "selected_count" not in summary["pairs"]["14"]
+
+
+def test_eir_angle_tie_uses_first_pair_id():
+    direction = torch.tensor([[1., -1., 1., -1.]])
+    shifts = {4: direction + 10, 2: direction + 5, 1: direction}
+    average = torch.stack(tuple(shifts.values())).mean(dim=0)
+    reward, totals = metrics.three_teacher_eir_reward(shifts, average, select=True)
+    torch.testing.assert_close(reward, (shifts[1] + shifts[2]) / 2)
+    assert totals["pair_12/selected_count"] == 1
+    assert totals["pair_14/selected_count"] == totals["pair_24/selected_count"] == 0
+    assert totals["fallback_count"] == 0

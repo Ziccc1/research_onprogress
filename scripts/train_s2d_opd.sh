@@ -143,7 +143,7 @@ fi
 if [ -n "${DIRECT_OPD_TRAINING_ARM:-}" ]; then
   DIRECT_OPD_OVERRIDES+=(+direct_opd_training_arm="${DIRECT_OPD_TRAINING_ARM}")
 fi
-if [[ "${DIRECT_OPD_TRAINING_ARM:-}" == *TOKENWISE_EIR ]]; then
+if [[ "${DIRECT_OPD_TRAINING_ARM:-}" == *TOKENWISE_EIR || "${DIRECT_OPD_TRAINING_ARM:-}" == EIR_AVG_3 || "${DIRECT_OPD_TRAINING_ARM:-}" == EIR_ANGLE ]]; then
   DIRECT_OPD_OVERRIDES+=("hydra.run.dir=${OUTPUTS_DIR}/hydra")
   export SWANLAB_LOG_DIR="${SWANLAB_LOG_DIR:-${OUTPUTS_DIR}/swanlog}"
 fi

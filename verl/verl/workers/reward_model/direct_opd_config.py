@@ -22,6 +22,8 @@ from .direct_opd_mapping import CONTRACT
 
 TRAINING_PAIRS = {"E1": ("1",), "E2": ("2",), "E3": ("1", "2")}
 CENTERED_COSINE_THRESHOLDS = {"E3_CENTERED_COSINE_NEG02": -0.2, "E3_CENTERED_COSINE_NEG04": -0.4}
+EIR_THREE_TEACHERS = ("1", "2", "4")
+EIR_THREE_TEACHER_MODES = {"EIR_AVG_3": "average", "EIR_ANGLE": "angle"}
 DEFAULT_TRAINING_PAIRS = TRAINING_PAIRS | {
     "E4": ("1", "2", "3"),
     "E5": ("1", "2", "3", "4"),
@@ -36,7 +38,9 @@ DEFAULT_TRAINING_PAIRS = TRAINING_PAIRS | {
     "QUESTA_DEEPSCALER": ("2", "3"),
     "QUESTA_DEEPMATH": ("2", "4"),
     "DEEPSCALER_DEEPMATH": ("3", "4"),
-} | dict.fromkeys(CENTERED_COSINE_THRESHOLDS, TRAINING_PAIRS["E3"])
+} | dict.fromkeys(CENTERED_COSINE_THRESHOLDS, TRAINING_PAIRS["E3"]) | dict.fromkeys(
+    EIR_THREE_TEACHER_MODES, EIR_THREE_TEACHERS,
+)
 SEQUENTIAL_PAIR_ORDERS = {"JUSTRL_THEN_QUESTA": (1, 2), "QUESTA_THEN_JUSTRL": (2, 1)}
 S2D_DIRECT_IDS = "s2d-direct-ids-v1"
 
@@ -122,6 +126,8 @@ def default_training_config(
         config["pair_schedule"] = ((150, order[0]), (300, order[1]))
     if arm in CENTERED_COSINE_THRESHOLDS:
         config["centered_cosine_threshold"] = CENTERED_COSINE_THRESHOLDS[arm]
+    if arm in EIR_THREE_TEACHER_MODES:
+        config["eir_three_teacher_mode"] = EIR_THREE_TEACHER_MODES[arm]
     return config
 
 
