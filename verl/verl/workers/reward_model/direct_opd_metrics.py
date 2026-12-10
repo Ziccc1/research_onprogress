@@ -268,7 +268,7 @@ def weak_to_strong_risk_metrics(shifts, combined, teacher_log_probs, rollout, sa
     metrics = {}
     for scope, deltas, aggregate, student_log_probs, columns in scopes:
         prefix = f"weak_to_strong/{scope}"
-        student = student_log_probs[mask].detach().float().cpu().numpy().reshape(-1)
+        student = student_log_probs.detach().float().cpu()[mask].numpy().reshape(-1)
         rewards = {name: value.numpy().reshape(-1) for name, value in deltas.items()}
         for name, values in (*rewards.items(), ("ensemble", aggregate.numpy().reshape(-1))):
             metrics.update({f"{prefix}/tail/{name}/{k}": v for k, v in _reward_tail_risk(values).items()})
