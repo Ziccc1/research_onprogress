@@ -19,6 +19,7 @@
 
 | 实验系列 | 训练臂（`ARM`） | 说明 |
 |---|---|---|
+| **Weak-to-Strong OPD** | `W2S_AVG_3`, `W2S_SUM_3` | Qwen3-4B Student，JustRL、QuestA、DeepMath 每步评分并复用 Reference。分别对三份原始隐式奖励取均值或求和。 |
 | **三 Teacher EIR** | `EIR_AVG_3`, `EIR_ANGLE` | JustRL、QuestA、DeepMath 每步评分。Avg-3 等权平均三份原始奖励。Angle 逐位置选择融合向量与两位教师的绝对夹角差最小的 Pair，再平均两份原始奖励。 |
 | **Dynamic EIR** | `DYNAMIC_EIR`, `DYNAMIC_EIR_MASK` | 同时挂载 4 个 Teacher，常规步仅激活 2 个；按 `TEACHER_SELECTION_INTERVAL`（默认 20）在当前训练批上探测 6 组 Pair 的 state-wise centered cosine，选择均值绝对值最小（最接近正交）的组合于下一步切换。`MASK` 版额外将激活组合中 `cos < -0.2` 位置的隐式奖励置零（保持原 loss 分母与 KL/熵项不变）。 |
 | **逐位置 Random 对照** | `RANDOM_TOKENWISE_EIR` | 将当前训练 batch 的 Local Pair 标签在有效位置间随机打乱，精确匹配当批 Pair 和教师用量。随机排列由训练 seed 和全局步数决定。 |
@@ -57,6 +58,22 @@ bash scripts/Multi-Direct-OPD.sh JUSTRL_DEEPSCALER
 Angle 在 Student Top-16 上逐位置计算 FP32 几何量，余弦截断到 `[-1, 1]` 后求夹角，记录单位为度。任一教师的中心化奖励范数或中心化融合向量的范数不超过 `1e-6` 时，该 Pair 在该位置无效。并列时取最小 Pair ID，三组全无效时使用三教师原始奖励均值。
 
 SwanLab 在 `eir_3/pair_{12,14,24}/` 下每 10 步记录当窗口的整体均值、有效计数和无效率。Angle 还记录选中位置的均值、选中数和选中比例，以及 `eir_3/fallback_ratio`。选中、无效及回退比例以全部有效回复位置为分母。整体均值以该 Pair 几何有效的位置为分母，选中均值以该 Pair 的选中位置为分母。每个 checkpoint 内的 `eir_pair_summary.json` 保存到该步为止的累计计数、总和和均值，续跑时累计接续。
+
+### Weak-to-Strong 奖励诊断
+
+```bash
+# 在两个独立节点分别执行
+bash scripts/Multi-Direct-OPD.sh W2S_AVG_3
+bash scripts/Multi-Direct-OPD.sh W2S_SUM_3
+```
+
+默认 Student 路径为 `$MODEL_ROOT/Qwen3-4B/3101254bbe4169895668a0e7653c3fd1f313576e`，可用 `ACTOR_MODEL_PATH` 指向集群上的同一 Qwen3-4B 快照。Teacher 池为 JustRL、QuestA 和 DeepMath，每步评分三个 Teacher 和两个不同的 Reference。[Qwen3-4B 快照](https://huggingface.co/Qwen/Qwen3-4B/tree/3101254bbe4169895668a0e7653c3fd1f313576e)
+
+相同 rollout 上，Sum3 的原始融合奖励与 Student 概率加权后的优势均为 Avg3 的三倍，奖励经理直接传递 Dense 奖励，`token_reward_direct` 只乘 response mask。Student 权重在 Top-16 上归一化，自适应 KL 按加权奖励均值的符号调整。
+
+SwanLab 按 `weak_to_strong/topk/` 和 `weak_to_strong/sampled/` 分别记录 `tail/`、`off_support/` 和 `dominance/`。Step 0 来自首次 Actor 更新前的训练 rollout，后续第 10、20、… 步使用对应训练批次的更新前统计。诊断批次的同一次 Teacher forward 同时读出 Top-16 和实际采样 token 的 log-prob。两套统计只计有效回复位置，Student Probability 使用同次 Student 评分的全词表概率。
+
+Tail 对每位 Teacher 及实际的融合奖励记录均值、总体标准差、Fisher excess kurtosis、绝对值分位数及尾部比例。Off-support 按每位 Teacher 的 `max(P_post, P_pre)` 分桶，阈值相等时归入较高的桶，桶内峰度针对绝对奖励。Dominance 使用三个原始奖励的绝对值，分母加 `1e-8`。空桶保留计数，零方差或中位数为零时省略对应的未定义指标。无法取得 Teacher 评分的采样位置在相应指标中计入 `invalid_count`。
 
 ## 评测与文档
 

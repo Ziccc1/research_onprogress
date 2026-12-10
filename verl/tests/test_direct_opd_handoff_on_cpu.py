@@ -1914,3 +1914,137 @@ def test_eir_angle_tie_uses_first_pair_id():
     assert totals["pair_12/selected_count"] == 1
     assert totals["pair_14/selected_count"] == totals["pair_24/selected_count"] == 0
     assert totals["fallback_count"] == 0
+
+
+def test_w2s_sampled_action_is_gathered_from_the_same_teacher_forward():
+    batch = student_think_batch()
+    # This terminal action is outside the Teacher vocabulary and is never a prefix ID.
+    batch.batch["responses"][0, 1] = batch.batch["input_ids"][0, -1] = DirectIDTeacher.config.vocab_size
+    rollout = training.frozen_from_batch(batch, direct_ids=True)
+    base = sequence.sequence_inputs(rollout, 8)
+    augmented = sequence.sequence_inputs(rollout, 8, include_sampled_action=True)
+    assert torch.equal(augmented["candidate_ids"][..., -1], rollout.responses)
+    assert rollout.responses[1, 0] not in rollout.topk_ids[1, 0]
+    calls = []
+    for inputs in (base, augmented):
+        teacher = DirectIDTeacher(0.001)
+        calls.append(teacher.calls)
+        replies = []
+
+        def rpc(shards, settings):
+            (shard,), ((revision, token_budget, logit_chunk_size),) = shards, settings
+            scores, codes = sequence.score_teacher_sequences(
+                teacher, shard, device="cpu", token_budget=token_budget, logit_chunk_size=logit_chunk_size,
+                vocab_size=teacher.config.vocab_size,
+            )
+            digest = update.dense_payload_digest(shard, sequence.INPUT_FIELDS)
+            replies.append(sequence.SequenceReply(0, revision, digest, scores, codes))
+            return [0]
+
+        report = {}
+        sequence.score_teacher_route(
+            inputs, rollout, SimpleNamespace(world_size=1, score_direct_opd_sequences=rpc),
+            pair=1, side="post", revision="test", report=report,
+            config=dict(teacher_rpc_sequences_per_rank=2, teacher_forward_token_budget=8,
+                        teacher_logit_chunk_size=2, rpc_timeout=3),
+            transport=SimpleNamespace(wait=lambda refs, **kwargs: (refs, []),
+                                      get=lambda ref, **kwargs: replies[ref]),
+        )
+        scores, codes = report[1, "post"]
+        if inputs is base:
+            expected = scores
+        else:
+            torch.testing.assert_close(scores[..., :-1], expected)
+            assert scores[0, 0, -1] == scores[0, 0, 0]
+            assert torch.isfinite(scores[1, 0, -1])
+            assert codes[0, 1, -1] == sequence.CANDIDATE_RANGE
+            assert torch.isnan(scores[0, 1, -1])
+    assert calls[0] == calls[1] and len(calls[0]) == 1
+
+
+def test_w2s_arms_keep_reward_scale_and_monitor_both_action_sets(tmp_path, monkeypatch):
+    shifts = {1: 2., 2: -4., 4: 11.}
+    batch = student_think_batch()
+    batch.batch["old_log_probs"] = torch.tensor([[-8., -9.], [-10., float("nan")]])
+    mask = batch.batch["response_mask"]
+    calls = []
+
+    def score_route(inputs, rollout, _group, *, pair, side, report, **kwargs):
+        ids = inputs["candidate_ids"]
+        calls.append((pair, side, ids.shape[-1]))
+        support = torch.tensor([1e-2, 1e-3, 1e-4, 1e-5, 1e-6] + [0.05] * 11).log()
+        delta = shifts[pair]
+        # JustRL and DeepMath receive the same reference tensor from the JustRL route.
+        pre = support if pair == 2 else support - 13.
+        values = pre + delta if side == "post" else pre
+        if ids.shape[-1] == 17:
+            sampled_delta = 12. if pair == 1 else delta
+            sampled_pre = -13. if pair == 2 else -25.
+            sample_value = sampled_pre + sampled_delta if side == "post" else sampled_pre
+            values = torch.cat((values, torch.tensor([sample_value])))
+        scores = torch.zeros_like(ids, dtype=torch.float32)
+        scores[rollout.response_mask] = values
+        if ids.shape[-1] == 17 and pair == 4 and side == "post":
+            scores[0, 1, -1] = float("nan")
+        report[pair, side] = (scores, torch.zeros_like(scores, dtype=torch.uint8))
+        return scores, f"{pair}_{side}"
+
+    monkeypatch.setattr(training, "score_teacher_route", score_route)
+    outputs = {}
+    for arm in ("W2S_AVG_3", "W2S_SUM_3"):
+        config = configuration.default_training_config(
+            "models", arm=arm, student_path="Qwen3-4B", dataset="train", prompts=2, responses=1,
+        )
+        trainer = SimpleNamespace(
+            actor_rollout_wg=SimpleNamespace(world_size=1),
+            config=SimpleNamespace(trainer=SimpleNamespace(default_local_dir=str(tmp_path / arm))),
+        )
+        routes = set(configuration.teacher_score_routes(config).values())
+        assert len(routes) == 5 and set(config["pairs"]) == {"1", "2", "4"}
+        groups = dict.fromkeys(configuration.worker_role(*route) for route in routes)
+        run = training.DenseTraining(trainer, config, config)
+        for step, expected_columns in ((1, 17), (9, 16), (10, 17), (11, 16)):
+            calls.clear()
+            result = run.score(batch, dict.fromkeys((1, 2, 4)), groups, step)
+            assert len(calls) == 5 and {width for _, _, width in calls} == {expected_columns}
+            assert not result["rm_scores"][~mask].any()
+            if expected_columns == 16:
+                assert not run.reward_risk_diagnostics
+                continue
+            outputs[arm] = result
+            stats = run.reward_risk_diagnostics
+            assert stats["weak_to_strong/topk/tail/ensemble/count"] == 48
+            assert stats["weak_to_strong/topk/tail/ensemble/mean"] == pytest.approx(3 if arm == "W2S_AVG_3" else 9)
+            assert stats["weak_to_strong/sampled/tail/ensemble/count"] == 2
+            assert stats["weak_to_strong/sampled/tail/ensemble/invalid_count"] == 1
+            assert stats["weak_to_strong/sampled/tail/ensemble/mean"] == pytest.approx(
+                19 / 3 if arm == "W2S_AVG_3" else 19,
+            )
+            assert stats["weak_to_strong/topk/dominance/mean"] == pytest.approx(11 / 17)
+            assert stats["weak_to_strong/topk/dominance/gt_0_5_ratio"] == 1
+            assert stats["weak_to_strong/sampled/dominance/mean"] == pytest.approx(12 / 27)
+            assert stats["weak_to_strong/sampled/dominance/invalid_count"] == 1
+            prefix = "weak_to_strong/topk/off_support/questa_nemotron/"
+            for label in ("1e-3_to_1e-2", "1e-4_to_1e-3", "1e-5_to_1e-4", "lt_1e-5"):
+                assert stats[prefix + label + "/count"] == 3
+            assert stats[prefix + "ge_1e-2/count"] == 36
+            lo = "weak_to_strong/sampled/off_support/justrl_deepseek/lt_1e-5/"
+            assert stats[lo + "count"] == 3
+            assert stats[lo + "student_probability_mean"] == pytest.approx(np.exp([-8., -9., -10.]).mean())
+            assert stats[lo + "abs_gt_10_ratio"] == 1
+    for name in ("delta_log_ratio", "rm_scores"):
+        torch.testing.assert_close(outputs["W2S_SUM_3"][name], 3 * outputs["W2S_AVG_3"][name])
+
+
+def test_reward_tail_risk_uses_signed_population_moments_and_strict_thresholds():
+    rewards = np.array([-10., -5., -3., 1., 2., 11.], dtype=np.float32)
+    stats = metrics._reward_tail_risk(rewards)
+    standardized = (rewards.astype(np.float64) - rewards.mean(dtype=np.float64)) / rewards.std(dtype=np.float64)
+    assert stats["mean"] == pytest.approx(rewards.mean())
+    assert stats["std"] == pytest.approx(rewards.std())
+    assert stats["kurtosis"] == pytest.approx((standardized**4).mean() - 3)
+    assert stats["abs_p99_over_p50"] == pytest.approx(np.quantile(abs(rewards), 0.99) / 4)
+    assert stats["abs_p99_9"] == pytest.approx(np.quantile(abs(rewards), 0.999))
+    assert stats["abs_gt_3_ratio"] == 3 / 6
+    assert stats["abs_gt_5_ratio"] == 2 / 6
+    assert stats["abs_gt_10_ratio"] == 1 / 6

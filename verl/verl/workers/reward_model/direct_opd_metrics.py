@@ -170,6 +170,118 @@ def reward_sample_metrics(reward, response_mask):
     return result
 
 
+_RISK_CHUNK_SIZE = 262144
+_SUPPORT_LOG_EDGES = np.log(np.array([1e-5, 1e-4, 1e-3, 1e-2])).astype(np.float32)
+_SUPPORT_BUCKETS = ("lt_1e-5", "1e-5_to_1e-4", "1e-4_to_1e-3", "1e-3_to_1e-2", "ge_1e-2")
+
+
+def weak_to_strong_reward(shifts, aggregation):
+    values = iter(shifts.values())
+    combined = next(values).clone()
+    for value in values:
+        combined.add_(value)
+    return combined.div_(len(shifts)) if aggregation == "average" else combined
+
+
+def _reward_moments(values):
+    mean = float(values.mean(dtype=np.float64))
+    squared_sum = fourth_sum = 0.0
+    for start in range(0, values.size, _RISK_CHUNK_SIZE):
+        centered = values[start:start + _RISK_CHUNK_SIZE].astype(np.float64) - mean
+        squared = np.square(centered)
+        squared_sum += float(squared.sum())
+        fourth_sum += float(np.square(squared).sum())
+    variance = squared_sum / values.size
+    moments = {"mean": mean, "std": math.sqrt(variance)}
+    if variance > 0:
+        moments["kurtosis"] = (fourth_sum / values.size) / variance**2 - 3.0
+    return moments
+
+
+def _extreme_reward_ratios(magnitudes):
+    return {f"abs_gt_{edge}_ratio": float((magnitudes > edge).mean()) for edge in (3, 5, 10)}
+
+
+def _reward_tail_risk(rewards):
+    finite = rewards[np.isfinite(rewards)]
+    metrics = {"count": finite.size, "invalid_count": rewards.size - finite.size}
+    if finite.size:
+        magnitudes = np.abs(finite)
+        metrics.update(_reward_moments(finite))
+        quantiles = np.quantile(magnitudes, (0.5, 0.95, 0.99, 0.999))
+        metrics.update(zip(("abs_p50", "abs_p95", "abs_p99", "abs_p99_9"), map(float, quantiles), strict=True))
+        if quantiles[0] > 0:
+            metrics["abs_p99_over_p50"] = float(quantiles[2] / quantiles[0])
+        metrics.update(_extreme_reward_ratios(magnitudes))
+    return metrics
+
+
+def _off_support_risk(rewards, log_support, student_log_probs):
+    bucket_ids = np.searchsorted(_SUPPORT_LOG_EDGES, log_support, side="right")
+    finite = np.isfinite(rewards) & np.isfinite(log_support) & np.isfinite(student_log_probs)
+    metrics = {"invalid_count": int((~finite).sum())}
+    for bucket_id, label in enumerate(_SUPPORT_BUCKETS):
+        selected = finite & (bucket_ids == bucket_id)
+        magnitudes = np.abs(rewards[selected])
+        metrics[f"{label}/count"] = magnitudes.size
+        if magnitudes.size:
+            moments = _reward_moments(magnitudes)
+            student_probability = np.exp(student_log_probs[selected].astype(np.float64))
+            metrics[f"{label}/student_probability_mean"] = float(student_probability.mean())
+            metrics[f"{label}/abs_mean"] = moments["mean"]
+            metrics[f"{label}/abs_p99"] = float(np.quantile(magnitudes, 0.99))
+            if "kurtosis" in moments:
+                metrics[f"{label}/abs_kurtosis"] = moments["kurtosis"]
+            metrics.update({f"{label}/{key}": value for key, value in _extreme_reward_ratios(magnitudes).items()})
+    return metrics
+
+
+def _teacher_dominance(rewards):
+    size = next(iter(rewards.values())).size
+    dominance = np.empty(size, dtype=np.float64)
+    for start in range(0, size, _RISK_CHUNK_SIZE):
+        rows = slice(start, start + _RISK_CHUNK_SIZE)
+        magnitudes = np.abs(np.stack([values[rows] for values in rewards.values()]))
+        dominance[rows] = magnitudes.max(axis=0) / (magnitudes.sum(axis=0, dtype=np.float64) + 1e-8)
+    finite = dominance[np.isfinite(dominance)]
+    metrics = {"count": finite.size, "invalid_count": size - finite.size}
+    if finite.size:
+        p95, p99 = np.quantile(finite, (0.95, 0.99))
+        metrics.update(
+            mean=float(finite.mean()), p95=float(p95), p99=float(p99),
+            gt_0_5_ratio=float((finite > 0.5).mean()), gt_0_8_ratio=float((finite > 0.8).mean()),
+        )
+    return metrics
+
+
+def weak_to_strong_risk_metrics(shifts, combined, teacher_log_probs, rollout, sampled_student_log_probs, aggregation):
+    """Summarize raw rewards separately for scored Top-K and sampled response actions."""
+    mask = rollout.response_mask
+    sampled_shifts = {
+        name: post[..., -1][mask] - pre[..., -1][mask] for name, (post, pre) in teacher_log_probs.items()
+    }
+    scopes = (
+        ("topk", shifts, combined, rollout.student_log_probs, slice(0, -1)),
+        ("sampled", sampled_shifts, weak_to_strong_reward(sampled_shifts, aggregation),
+         sampled_student_log_probs, -1),
+    )
+    metrics = {}
+    for scope, deltas, aggregate, student_log_probs, columns in scopes:
+        prefix = f"weak_to_strong/{scope}"
+        student = student_log_probs[mask].detach().float().cpu().numpy().reshape(-1)
+        rewards = {name: value.numpy().reshape(-1) for name, value in deltas.items()}
+        for name, values in (*rewards.items(), ("ensemble", aggregate.numpy().reshape(-1))):
+            metrics.update({f"{prefix}/tail/{name}/{k}": v for k, v in _reward_tail_risk(values).items()})
+        for name, (post, pre) in teacher_log_probs.items():
+            log_support = torch.maximum(post[..., columns][mask], pre[..., columns][mask]).numpy().reshape(-1)
+            metrics.update({
+                f"{prefix}/off_support/{name}/{k}": v
+                for k, v in _off_support_risk(rewards[name], log_support, student).items()
+            })
+        metrics.update({f"{prefix}/dominance/{k}": v for k, v in _teacher_dominance(rewards).items()})
+    return metrics
+
+
 def implicit_reward_metrics(teacher_rewards, average_reward, *, include_geometry=False):
     """Summarize aligned unweighted log-ratios over valid [state, candidate] coordinates."""
     sources = {name: reward.detach().cpu().numpy() for name, reward in teacher_rewards.items()}

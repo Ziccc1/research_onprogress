@@ -1999,6 +1999,12 @@ class RayPPOTrainer:
                         rewards = self.direct_opd_training.score(
                             batch, self.direct_opd_teacher_adapters, self.direct_opd_teacher_groups, self.global_steps,
                         )
+                        risk = self.direct_opd_training.reward_risk_diagnostics
+                        if self.global_steps == 1 and risk:
+                            # The first on-policy batch was scored before the first Actor update.
+                            logger.log(data=risk, step=0)
+                        else:
+                            metrics.update(risk)
                         for key, value in rewards.items():
                             batch.batch[key] = value.to(batch.batch["student_top_k_log_probs"].device)
                         valid_rewards = batch.batch["rm_scores"][batch.batch["response_mask"].bool()]

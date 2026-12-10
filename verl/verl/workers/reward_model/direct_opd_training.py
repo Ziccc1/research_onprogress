@@ -37,6 +37,8 @@ from .direct_opd_metrics import (
     state_centered_cosines,
     summarize_three_teacher_geometry,
     three_teacher_eir_reward,
+    weak_to_strong_reward,
+    weak_to_strong_risk_metrics,
 )
 from .direct_opd_scoring import (
     FrozenRollout,
@@ -333,6 +335,13 @@ class DenseTraining:
     def __init__(self, trainer, config, static_config, *, admission=None):
         self.trainer = trainer
         self.config = {**config, "training_seed": admission["training_seed"]} if admission else config
+        self.weak_to_strong_aggregation = config.get("weak_to_strong_aggregation")
+        if self.weak_to_strong_aggregation is not None and (
+            self.weak_to_strong_aggregation not in {"average", "sum"} or config["contract"] != S2D_DIRECT_IDS
+            or set(config["pairs"]) != set(EIR_THREE_TEACHERS)
+        ):
+            raise ValueError("Weak-to-strong diagnostics require Direct-ID JustRL, QuestA and DeepMath")
+        self.reward_risk_diagnostics = {}
         self.eir_mode = config.get("eir_three_teacher_mode")
         if self.eir_mode is not None and (
             self.eir_mode not in {"average", "angle"} or config["contract"] != S2D_DIRECT_IDS
@@ -396,6 +405,7 @@ class DenseTraining:
     def score(self, batch, resources, teacher_groups, step):
         self.preparation = None
         self.diagnostics = {}
+        self.reward_risk_diagnostics = {}
         self.pending_eir_geometry = None
         scorer, rollout, report = None, None, {}
         sequence_report, pair_shifts, rpc_seconds = {}, None, {}
@@ -408,10 +418,28 @@ class DenseTraining:
             rollout = frozen_from_batch(batch, direct_ids=direct_ids)
             self.pending_tokens = int(rollout.response_mask.sum().item())
             if direct_ids:
+                collect_risk = self.weak_to_strong_aggregation is not None and (step == 1 or step % 10 == 0)
                 pair_shifts, shards = self.score_sequences(
                     rollout, teacher_groups, sequence_report, rpc_seconds, scored_pairs,
+                    include_sampled_action=collect_risk,
                 )
-                if "soft_pair_tau" in self.config:
+                if self.weak_to_strong_aggregation is not None:
+                    combined = weak_to_strong_reward(pair_shifts, self.weak_to_strong_aggregation)
+                    if collect_risk:
+                        names = {
+                            pair: TEACHER_NAMES[Path(self.config["pairs"][str(pair)]["post"]["model"]).parent.name]
+                            for pair in scored_pairs
+                        }
+                        teacher_log_probs = {
+                            name: (sequence_report[pair, "post"][0], sequence_report[pair, "pre"][0])
+                            for pair, name in names.items()
+                        }
+                        self.reward_risk_diagnostics = weak_to_strong_risk_metrics(
+                            {name: pair_shifts[pair] for pair, name in names.items()}, combined,
+                            teacher_log_probs, rollout, batch.batch["old_log_probs"],
+                            self.weak_to_strong_aggregation,
+                        )
+                elif "soft_pair_tau" in self.config:
                     combined = soft_tokenwise_pair_reward(pair_shifts, self.config["soft_pair_tau"], self.diagnostics)
                 elif self.config.get("tokenwise_pair_selection"):
                     rng = None
@@ -533,10 +561,13 @@ class DenseTraining:
                 diagnostics["student/truncation_ratio"] = known.count("length") / len(known)
         return diagnostics
 
-    def score_sequences(self, rollout, groups, report, rpc_seconds, scored_pairs):
+    def score_sequences(self, rollout, groups, report, rpc_seconds, scored_pairs, *, include_sampled_action=False):
         import ray
 
-        inputs = sequence_inputs(rollout, self.config["max_input_tokens"])
+        inputs = sequence_inputs(
+            rollout, self.config["max_input_tokens"], include_sampled_action=include_sampled_action,
+        )
+        topk = rollout.topk_ids.shape[-1]
         mask = rollout.response_mask
         routes = teacher_score_routes(self.config)
         route_digests = {}
@@ -556,7 +587,7 @@ class DenseTraining:
                 # Each logical side keeps a receipt, even when it shares the verified score tensor.
                 report[pair, side] = report[route]
                 receipts.append((worker_role(pair, side), route_digests[route]))
-            shift = report[pair, "post"][0][mask] - report[pair, "pre"][0][mask]
+            shift = report[pair, "post"][0][..., :topk][mask] - report[pair, "pre"][0][..., :topk][mask]
             if not shift.isfinite().all():
                 raise SequenceScoringError(pair, None, "NONFINITE_SHIFT", "Pre/Post difference overflowed")
             shifts[pair] = shift
