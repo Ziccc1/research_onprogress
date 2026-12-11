@@ -111,8 +111,9 @@ def test_response_coordinates_and_empty_rank_are_differentiable():
     assert output.log_probs.shape == (0,)
 
 
+@pytest.mark.parametrize("candidate_count", [16, 17])
 @torch.no_grad()
-def test_teacher_projection_matches_full_forward_and_preserves_advantages():
+def test_teacher_projection_matches_full_forward_and_preserves_advantages(candidate_count):
     from transformers import Qwen3Config, Qwen3ForCausalLM
 
     torch.manual_seed(52)
@@ -128,7 +129,7 @@ def test_teacher_projection_matches_full_forward_and_preserves_advantages():
     )
     teacher = Qwen3ForCausalLM(config).eval()
     predictors = torch.tensor([[1, 2, 3], [0, 1, -1], [-1, -1, -1]])
-    targets = torch.randint(config.vocab_size, (3, 3, 16))
+    targets = torch.randint(config.vocab_size, (3, 3, candidate_count))
     inputs = {
         "input_ids": torch.randint(config.vocab_size, (3, 4)),
         "predictors": predictors,
@@ -155,12 +156,13 @@ def test_teacher_projection_matches_full_forward_and_preserves_advantages():
     teacher.model.layers[0].mlp.down_proj.weight.mul_(1.5)
     baseline_post, _ = score_pair(teacher, 4, False)
     optimized_post, _ = score_pair(teacher, 12, True)
-    student_log_probs = torch.randn_like(baseline_pre)
+    # W2S can request a 17th diagnostic log-prob, but the loss remains Top-16.
+    student_log_probs = torch.randn_like(baseline_pre[..., :16])
     rollout = SimpleNamespace(
         response_mask=valid, student_log_probs=student_log_probs, student_q=student_log_probs.softmax(dim=-1)
     )
-    baseline = scoring.dense_reward_from_shifts(rollout, (baseline_post - baseline_pre)[valid])
-    optimized = scoring.dense_reward_from_shifts(rollout, (optimized_post - optimized_pre)[valid])
+    baseline = scoring.dense_reward_from_shifts(rollout, (baseline_post - baseline_pre)[..., :16][valid])
+    optimized = scoring.dense_reward_from_shifts(rollout, (optimized_post - optimized_pre)[..., :16][valid])
     for old, new in (
         (baseline_pre, optimized_pre),
         (baseline_post, optimized_post),
@@ -173,7 +175,7 @@ def test_teacher_projection_matches_full_forward_and_preserves_advantages():
     torch.testing.assert_close(bf16_post[valid], optimized_post[valid], atol=0.015, rtol=0)
     print(f"teacher bf16 CPU max_abs={(bf16_post - optimized_post).abs().max().item():.8g}")
 
-    targets[0, 1, 0] = config.vocab_size
+    targets[0, 1, -1] = config.vocab_size
     inputs["input_ids"][1, 1] = config.vocab_size
     old_scores, old_codes = score_pair(teacher, 4, False)
     new_scores, new_codes = score_pair(teacher, 12, True)

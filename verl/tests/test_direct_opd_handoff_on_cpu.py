@@ -250,7 +250,11 @@ def test_sequence_rpc_sends_compact_shards_without_changing_request():
         ("E3", 20, (1, 2)),
         ("E4", 50, (1, 2, 3)),
         ("E5", 50, (1, 2, 3, 4)),
+        ("JUSTRL_QUESTA", 300, (1, 2)),
         ("JUSTRL_DEEPSCALER", 300, (1, 3)),
+        ("JUSTRL_DEEPMATH", 300, (1, 4)),
+        ("QUESTA_DEEPSCALER", 300, (2, 3)),
+        ("QUESTA_DEEPMATH", 300, (2, 4)),
         ("DEEPSCALER_DEEPMATH", 300, (3, 4)),
         ("JUSTRL_THEN_QUESTA", 150, (1,)),
         ("JUSTRL_THEN_QUESTA", 151, (2,)),
@@ -397,6 +401,71 @@ def test_sequence_training_matches_prefix_oracle_and_shards_by_response(
     update.validate_shards(manifest, receipts)
     with pytest.raises(update.UpdateRejected, match="Missing"):
         update.validate_shards(manifest, receipts[:-1])
+
+
+@pytest.mark.parametrize(
+    ("arm", "threshold", "kept"),
+    [
+        ("E3_CENTERED_COSINE_NEG02", -0.2, [[False, False], [True, False]]),
+        ("E3_CENTERED_COSINE_NEG04", -0.4, [[False, True], [True, False]]),
+    ],
+)
+def test_centered_cosine_arm_scores_full_rollout_and_binds_state_mask(arm, threshold, kept, tmp_path, monkeypatch):
+    batch = student_think_batch()
+    batch.batch["old_log_probs"] = torch.zeros_like(batch.batch["response_mask"], dtype=torch.float32)
+    config = configuration.default_training_config(
+        "models", arm=arm, student_path="student", dataset="train", prompts=2, responses=1,
+    )
+    assert tuple(config["pairs"]) == ("1", "2")
+    assert config["centered_cosine_threshold"] == threshold
+    left = torch.tensor([1.0, -1.0] + [0.0] * 14)
+    partial_conflict = torch.tensor([-1.0, 1.0, 3.0, -3.0] + [0.0] * 12)
+    shifts = {1: left.expand(3, -1) + 5, 2: torch.stack((-left, partial_conflict, left)) + 12}
+    calls = []
+
+    def score_route(_inputs, rollout, _group, *, pair, side, report, **kwargs):
+        calls.append((pair, side))
+        scores = torch.zeros_like(rollout.student_log_probs)
+        if side == "post":
+            scores[rollout.response_mask] = shifts[pair]
+        report[pair, side] = (scores, torch.zeros_like(scores, dtype=torch.uint8))
+        return scores, f"{pair}_{side}"
+
+    monkeypatch.setattr(training, "score_teacher_route", score_route)
+    trainer = SimpleNamespace(
+        actor_rollout_wg=SimpleNamespace(world_size=1),
+        config=SimpleNamespace(trainer=SimpleNamespace(default_local_dir=str(tmp_path))),
+    )
+    runtime = training.DenseTraining(trainer, config, config)
+    routes = [(pair, side) for pair in (1, 2) for side in ("pre", "post")]
+    groups = dict.fromkeys(configuration.worker_role(*route) for route in routes)
+    rollout = training.frozen_from_batch(batch, direct_ids=True)
+    original_mask = rollout.response_mask.clone()
+    tensors = runtime.score(batch, dict.fromkeys((1, 2)), groups, step=1)
+
+    assert calls == routes
+    assert tensors[update.DIRECT_OPD_LOSS_MASK].tolist() == kept
+    assert torch.equal(batch.batch["response_mask"], original_mask)
+    expected = (shifts[1] + shifts[2]) / 2
+    torch.testing.assert_close(
+        tensors["rm_scores"][rollout.response_mask], expected * rollout.student_q[rollout.response_mask],
+    )
+    assert runtime.diagnostics["training/filtered_state_ratio"] == pytest.approx((3 - sum(map(sum, kept))) / 3)
+    payload = {**batch.batch, **tensors}
+    assert runtime.preparation[0].scored_input == update.scored_payload_digest(payload)
+    del payload[update.DIRECT_OPD_LOSS_MASK]
+    assert runtime.preparation[0].scored_input != update.scored_payload_digest(payload)
+
+
+def test_centered_cosine_keeps_exact_threshold_and_constant_rows():
+    left = torch.tensor([[1.0, -1.0, 1.0, -1.0] + [0.0] * 12]).expand(3, -1)
+    right = torch.tensor([
+        [-1.0, 1.0, -1.0, 1.0, 6.0, -6.0, 3.0, -3.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 0.0, 0.0],
+        [-2.0, 2.0, -2.0, 2.0, 6.0, -6.0, 2.0, -2.0, 1.0, -1.0, 1.0, -1.0, 0.0, 0.0, 0.0, 0.0],
+        [3.0] * 16,
+    ])
+    assert metrics.centered_cosine_below(left + 5, right + 12, -0.2).tolist() == [False, True, False]
+    assert metrics.centered_cosine_below(left + 5, right + 12, -0.4).tolist() == [False, False, False]
 
 
 def test_implicit_reward_summary_and_state_centering():
@@ -1290,6 +1359,8 @@ def test_training_settings_bind_effective_data_selection(monkeypatch, name, chan
         "temperature",
         "missing_ref",
         "nonfinite_ref",
+        "changed_loss_mask",
+        "missing_loss_mask",
     ],
 )
 def test_actor_worker_collective_rejects_changed_loss_payload(monkeypatch, changed):
@@ -1330,6 +1401,8 @@ def test_actor_worker_collective_rejects_changed_loss_payload(monkeypatch, chang
         else sampled.clone()
         for name in (*update.SCORED_PAYLOAD_FIELDS, "advantages", "ref_log_prob")
     }
+    if changed in {"changed_loss_mask", "missing_loss_mask"}:
+        batch[update.DIRECT_OPD_LOSS_MASK] = torch.ones_like(sampled, dtype=torch.bool)
     token = ("step", "digest")
     meta = {"temperature": 1.0, "actor_kl_loss_coef": 0.2, "dense_update_token": token}
     data = SimpleNamespace(batch=batch, meta_info=meta)
@@ -1341,6 +1414,10 @@ def test_actor_worker_collective_rejects_changed_loss_payload(monkeypatch, chang
         del batch["ref_log_prob"]
     elif changed == "nonfinite_ref":
         batch["ref_log_prob"].fill_(float("nan"))
+    elif changed == "missing_loss_mask":
+        del batch[update.DIRECT_OPD_LOSS_MASK]
+    elif changed == "changed_loss_mask":
+        batch[update.DIRECT_OPD_LOSS_MASK].zero_()
     else:
         batch[changed].zero_()
     with pytest.raises(update.RecoveryRequired, match="collective rejected"):
@@ -1483,3 +1560,501 @@ def test_training_domain_binds_actual_prompt_and_order_without_advancing_sampler
     rows[first]["raw_prompt_ids"] = [100]
     assert digest != admission.training_domain_sha256(rows, sampler, 2)
     assert digest != admission.training_domain_sha256(rows, list(reversed(range(5))), 2)
+
+
+@pytest.mark.parametrize("arm", ["DYNAMIC_EIR", "DYNAMIC_EIR_MASK"])
+def test_dynamic_eir_probe_training_and_resume(arm, tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "ray", SimpleNamespace(get=lambda refs, timeout: refs))
+    config = configuration.default_training_config(
+        "models", arm=arm, student_path="student", dataset="train", prompts=2, responses=1,
+        teacher_selection_interval=2,
+    )
+    config.update(update_timeout=3, checkpoint_timeout=3)
+    trainer = SimpleNamespace(
+        actor_rollout_wg=MockActors(),
+        config=SimpleNamespace(
+            trainer=SimpleNamespace(default_local_dir=tmp_path),
+            actor_rollout_ref=SimpleNamespace(actor=SimpleNamespace(kl_loss_coef=0.3)),
+        ),
+        train_dataloader=SimpleNamespace(state_dict=lambda: {}, load_state_dict=lambda _: None),
+    )
+    resources = {int(pair): None for pair in config["pairs"]}
+    routes = configuration.teacher_score_routes(config)
+    groups = dict.fromkeys(configuration.worker_role(*route) for route in routes.values())
+    calls = []
+    a = torch.tensor([1., -1.] + [0.] * 14)
+    b = torch.tensor([0., 0., 1., -1.] + [0.] * 12)
+    shifts = {1: a.expand(3, -1) + 1, 2: -a.expand(3, -1) + 3, 3: torch.stack((a, -a, b)) + 2, 4: a.expand(3, -1)}
+
+    def score_route(_inputs, rollout, _group, *, pair, side, report, **kwargs):
+        calls.append((pair, side))
+        scores = torch.zeros_like(rollout.student_log_probs)
+        if side == "post":
+            scores[rollout.response_mask] = shifts[pair]
+        report[pair, side] = (scores, torch.zeros_like(scores, dtype=torch.uint8))
+        return scores, f"{pair}_{side}"
+
+    monkeypatch.setattr(training, "score_teacher_route", score_route)
+
+    class Batch(SimpleNamespace):
+        def __len__(self):
+            return len(self.batch["responses"])
+
+        def chunk(self, count):
+            return [
+                SimpleNamespace(batch={k: v[i:i + 1] for k, v in self.batch.items()}, meta_info=self.meta_info)
+                for i in range(count)
+            ]
+
+    def new_run():
+        run = training.DenseTraining(trainer, config, config)
+        run.stop_workers = lambda: None
+        return run
+
+    run = new_run()
+    run.restore()
+    for step in (1, 2, 3):
+        batch = Batch(**vars(student_think_batch()), meta_info={"temperature": 1.0, "actor_kl_loss_coef": 0.3})
+        batch.batch["old_log_probs"] = torch.zeros(2, 2)
+        batch.batch["ref_log_prob"] = torch.zeros(2, 2)
+        rollout = training.frozen_from_batch(batch, direct_ids=True)
+        mask = rollout.response_mask
+        calls.clear()
+        result = run.score(batch, resources, groups, step)
+        active = (1, 2) if step == 1 else (1, 3)
+        probe = step in (1, 3)
+        assert run.selection.active == active
+        assert run.diagnostics["dynamic_eir/active_pair_id"] == (12 if step == 1 else 13)
+        assert len(set(calls)) == len(calls) == (6 if probe else 3)
+        assert {pair for pair, side in calls if side == "post"} == (set(resources) if probe else set(active))
+        if probe:
+            assert run.diagnostics["dynamic_eir/selected_pair_id"] == 13
+            prefix = "dynamic_eir/pair_13/"
+            assert run.diagnostics[prefix + "mean_centered_cosine"] == pytest.approx(0)
+            assert run.diagnostics[prefix + "mean_absolute_centered_cosine"] == pytest.approx(2 / 3)
+            assert run.diagnostics[prefix + "fraction_below_neg02"] == pytest.approx(1 / 3)
+            # Offsets of one on all 16 candidates remain in the raw distance.
+            assert run.diagnostics[prefix + "mean_euclidean_distance"] == pytest.approx(
+                (4 + math.sqrt(24) + math.sqrt(20)) / 3
+            )
+            assert sum(k.endswith("/mean_euclidean_distance") for k in run.diagnostics) == 6
+            assert sum(k.endswith("/mean_centered_cosine") for k in run.diagnostics) == 6
+        else:
+            assert "dynamic_eir/selected_pair_id" not in run.diagnostics
+            assert not any(k.endswith("/mean_euclidean_distance") for k in run.diagnostics)
+        expected = (shifts[active[0]] + shifts[active[1]]) / 2
+        if arm == "DYNAMIC_EIR_MASK":
+            unmasked_mean = (expected * rollout.student_q[mask]).mean().item()
+            assert run.diagnostics["dynamic_eir/unmasked_weighted_reward_mean"] == pytest.approx(unmasked_mean)
+            assert run.diagnostics["dynamic_eir/mask_ratio"] == pytest.approx(1 if step == 1 else 1 / 3)
+            expected[[True, True, True] if step == 1 else [False, True, False]] = 0
+        else:
+            assert "dynamic_eir/mask_ratio" not in run.diagnostics
+        torch.testing.assert_close(result["delta_log_ratio"][mask], expected)
+        torch.testing.assert_close(result["rm_scores"][mask], expected * rollout.student_q[mask])
+        assert update.DIRECT_OPD_LOSS_MASK not in result
+        batch.batch.update(result, advantages=result["rm_scores"])
+        if step == 1:
+            run.actor.fail_vote = True
+            with pytest.raises(update.UpdateRejected):
+                run.update_actor(batch, step)
+            assert run.selection.active == (1, 2) and sum(run.selection.counts.values()) == 0
+            run.actor.fail_vote = False
+            run.score(batch, resources, groups, step)
+        run.update_actor(batch, step)
+        assert run.selection.active == (1, 3)
+        if probe:
+            assert run.diagnostics["dynamic_eir/pair_13/selection_frequency"] == 1
+            assert run.diagnostics["dynamic_eir/teacher_3/selection_frequency"] == 1
+        run.save(step)
+        trainer.actor_rollout_wg = MockActors()
+        run = new_run()
+        run.restore()
+        assert run.committed_step == step and run.selection.active == (1, 3)
+        assert run.selection.counts[(1, 3)] == (step + 1) // 2
+        assert run.actor.schedulers[0].last_epoch == step
+
+
+def test_dynamic_eir_interval_and_undefined_cosines():
+    kwargs = dict(arm="DYNAMIC_EIR", student_path="student", dataset="train", prompts=2, responses=1)
+    assert configuration.default_training_config("models", **kwargs)["teacher_selection_interval"] == 20
+    for interval in (0, -1, 2.5, True):
+        with pytest.raises(ValueError, match="positive integer"):
+            configuration.default_training_config("models", **kwargs, teacher_selection_interval=interval)
+    selection = training.DynamicTeacherSelection(20)
+    assert [i for i in range(1, 43) if selection.is_probe(i)] == [1, 21, 41]
+    shifts = dict.fromkeys((1, 2, 3, 4), torch.ones(3, 16))
+    metrics = {}
+    assert not selection.evaluate(shifts, 1, True, metrics).any()
+    assert metrics["dynamic_eir/selected_pair_id"] == 12
+    assert math.isnan(metrics["dynamic_eir/pair_12/mean_centered_cosine"])
+
+
+def test_dynamic_eir_ranks_absolute_signed_mean_before_taking_absolute_state_cosines():
+    selection = training.DynamicTeacherSelection(1)
+    a = torch.tensor([1., -1., 0., 0.])
+    b = torch.tensor([0., 0., 1., -1.])
+    shifts = {
+        1: a.expand(4, -1), 2: torch.stack((a, -a, a, -a)),
+        3: (a + b).expand(4, -1), 4: (a + b).expand(4, -1),
+    }
+    metrics = {}
+    selection.evaluate(shifts, 1, False, metrics)
+    assert metrics["dynamic_eir/pair_12/mean_centered_cosine"] == 0
+    assert metrics["dynamic_eir/pair_12/mean_absolute_centered_cosine"] == pytest.approx(1)
+    assert metrics["dynamic_eir/pair_13/mean_absolute_centered_cosine"] < 0.8
+    assert metrics["dynamic_eir/selected_pair_id"] == 12
+
+
+@pytest.mark.parametrize(("arm", "tau"), [
+    ("TOKENWISE_EIR", 0.2), ("RANDOM_TOKENWISE_EIR", 0.2),
+    ("SOFT_TOKENWISE_EIR", 0.1), ("SOFT_TOKENWISE_EIR", 0.3),
+])
+def test_tokenwise_eir_selects_per_state_and_uses_raw_rewards(tmp_path, monkeypatch, arm, tau):
+    config = configuration.default_training_config(
+        "models", arm=arm, student_path="student", dataset="train", prompts=2, responses=1, soft_pair_tau=tau,
+    )
+    trainer = SimpleNamespace(
+        actor_rollout_wg=SimpleNamespace(world_size=1),
+        config=SimpleNamespace(trainer=SimpleNamespace(default_local_dir=str(tmp_path))),
+    )
+    a = torch.tensor([1., -1.] + [0.] * 14)
+    b = torch.tensor([0., 0., 1., -1.] + [0.] * 12)
+    z = torch.zeros_like(a)
+    shifts = {
+        1: torch.stack((a, a + b, z)) + 2, 2: torch.stack((b, a + b, z)) - 5,
+        3: torch.stack((-a, a, z)) + 7, 4: torch.stack((a + b, b, z)) + 11,
+    }
+    calls = []
+
+    def score_route(_inputs, rollout, _group, *, pair, side, report, **kwargs):
+        calls.append((pair, side))
+        scores = torch.zeros_like(rollout.student_log_probs)
+        if side == "post":
+            scores[rollout.response_mask] = shifts[pair]
+        report[pair, side] = (scores, torch.zeros_like(scores, dtype=torch.uint8))
+        return scores, f"{pair}_{side}"
+
+    monkeypatch.setattr(training, "score_teacher_route", score_route)
+    batch = student_think_batch()
+    batch.batch["old_log_probs"] = torch.zeros(2, 2)
+    rollout = training.frozen_from_batch(batch, direct_ids=True)
+    mask = rollout.response_mask
+    resources = dict.fromkeys(int(i) for i in config["pairs"])
+    routes = set(configuration.teacher_score_routes(config).values())
+    groups = dict.fromkeys(configuration.worker_role(*route) for route in routes)
+    run = training.DenseTraining(trainer, config, config)
+    for step in (1, 2):
+        calls.clear()
+        result = run.score(batch, resources, groups, step)
+        assert len(calls) == len(set(calls)) == 6
+        assert {i for i, side in calls if side == "post"} == {1, 2, 3, 4}
+        if arm != "SOFT_TOKENWISE_EIR":
+            choices = [(1, 2), (3, 4), (1, 2)]
+            if arm == "RANDOM_TOKENWISE_EIR":
+                order = np.random.default_rng([42, step]).permutation(len(choices))
+                choices = [choices[i] for i in order]
+                if step == 1:
+                    assert choices != [(1, 2), (3, 4), (1, 2)]
+            expected = torch.stack([(shifts[i][t] + shifts[j][t]) / 2 for t, (i, j) in enumerate(choices)])
+            assert run.diagnostics["tokenwise_eir/pair_12/selection_frequency"] == pytest.approx(2 / 3)
+            assert run.diagnostics["tokenwise_eir/pair_34/selection_frequency"] == pytest.approx(1 / 3)
+            assert run.diagnostics["tokenwise_eir/undefined_fraction"] == pytest.approx(1 / 3)
+        else:
+            assert config["soft_pair_tau"] == tau
+            pairs = list(combinations(shifts, 2))
+            centered = {i: x - x.mean(dim=-1, keepdim=True) for i, x in shifts.items()}
+            cosines = torch.stack([
+                torch.nn.functional.cosine_similarity(centered[i], centered[j]) for i, j in pairs
+            ], dim=-1)
+            weights = torch.softmax(-cosines.abs() / tau, dim=-1)
+            expected = sum(weights[:, k:k+1] * (shifts[i] + shifts[j]) / 2 for k, (i, j) in enumerate(pairs))
+            assert run.diagnostics["soft_tokenwise_eir/undefined_fraction"] == pytest.approx(1 / 3)
+            for k, (i, j) in enumerate(pairs):
+                assert run.diagnostics[f"soft_tokenwise_eir/pair_{i}{j}/mean_weight"] == pytest.approx(
+                    weights[:, k].mean().item()
+                )
+        torch.testing.assert_close(result["delta_log_ratio"][mask], expected)
+        torch.testing.assert_close(result["rm_scores"][mask], expected * rollout.student_q[mask])
+        assert not result["rm_scores"][~mask].any()
+
+
+def test_soft_pair_temperature_and_partial_undefined():
+    kwargs = dict(arm="SOFT_TOKENWISE_EIR", student_path="student", dataset="train", prompts=2, responses=1)
+    for tau in (0, -1, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="soft_pair_tau"):
+            configuration.default_training_config("models", soft_pair_tau=tau, **kwargs)
+    a = torch.tensor([[1., -1., 0., 0.]])
+    b = torch.tensor([[0., 0., 1., -1.]])
+    shifts = {1: a + 5, 2: b - 2, 3: a + b + 8, 4: torch.full_like(a, 100)}
+    metrics = {}
+    result = training.soft_tokenwise_pair_reward(shifts, 1e-300, metrics)
+    torch.testing.assert_close(result, (shifts[1] + shifts[2]) / 2)
+    assert metrics["soft_tokenwise_eir/pair_12/mean_weight"] == 1.0
+    result = training.soft_tokenwise_pair_reward(shifts, 1e20, metrics)
+    torch.testing.assert_close(result, (shifts[1] + shifts[2] + shifts[3]) / 3)
+    assert metrics["soft_tokenwise_eir/pair_14/mean_weight"] == 0.0
+
+
+@pytest.mark.parametrize(("arm", "select"), [("EIR_AVG_3", False), ("EIR_ANGLE", True)])
+def test_three_teacher_eir_scores_and_restores_committed_geometry(arm, select, tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "ray", SimpleNamespace(get=lambda refs, timeout: refs))
+    config = configuration.default_training_config(
+        "models", arm=arm, student_path="student", dataset="train", prompts=2, responses=1,
+    )
+    config.update(update_timeout=3, checkpoint_timeout=3)
+    assert tuple(config["pairs"]) == ("1", "2", "4")
+    trainer = SimpleNamespace(
+        actor_rollout_wg=MockActors(),
+        config=SimpleNamespace(
+            trainer=SimpleNamespace(default_local_dir=tmp_path),
+            actor_rollout_ref=SimpleNamespace(actor=SimpleNamespace(kl_loss_coef=0.3)),
+        ),
+        train_dataloader=SimpleNamespace(state_dict=lambda: {}, load_state_dict=lambda _: None),
+    )
+    a = torch.tensor([1., -1.] + [0.] * 14)
+    b = torch.tensor([0., 0., 1., -1.] + [0.] * 12)
+    shifts = {
+        1: torch.stack((a, torch.zeros_like(a), a)) + 2,
+        2: torch.stack((3 * b, a, -a)) + 7,
+        4: torch.stack((b, b, a * 1e-7)) - 0.25,
+    }
+    average = torch.stack(tuple(shifts.values())).mean(dim=0)
+    expected = average.clone()
+    if select:
+        expected[0] = (shifts[1][0] + shifts[4][0]) / 2
+        expected[1] = (shifts[2][1] + shifts[4][1]) / 2
+    calls = []
+    resources = dict.fromkeys(map(int, config["pairs"]))
+    routes = set(configuration.teacher_score_routes(config).values())
+    groups = dict.fromkeys(configuration.worker_role(*route) for route in routes)
+
+    def score_route(_inputs, rollout, _group, *, pair, side, report, **kwargs):
+        calls.append((pair, side))
+        scores = torch.zeros_like(rollout.student_log_probs)
+        if side == "post":
+            scores[rollout.response_mask] = shifts[pair]
+        report[pair, side] = (scores, torch.zeros_like(scores, dtype=torch.uint8))
+        return scores, f"{pair}_{side}"
+
+    monkeypatch.setattr(training, "score_teacher_route", score_route)
+
+    class Batch(SimpleNamespace):
+        def __len__(self):
+            return len(self.batch["responses"])
+
+        def chunk(self, count):
+            return [
+                SimpleNamespace(batch={k: v[i:i + 1] for k, v in self.batch.items()}, meta_info=self.meta_info)
+                for i in range(count)
+            ]
+
+    run = training.DenseTraining(trainer, config, config)
+    run.stop_workers = lambda: None
+    run.restore()
+    for step in range(1, 12):
+        batch = Batch(**vars(student_think_batch()), meta_info={"temperature": 1.0, "actor_kl_loss_coef": 0.3})
+        batch.batch.update(old_log_probs=torch.zeros(2, 2), ref_log_prob=torch.zeros(2, 2))
+        rollout = training.frozen_from_batch(batch, direct_ids=True)
+        mask = rollout.response_mask
+        calls.clear()
+        result = run.score(batch, resources, groups, step)
+        assert set(calls) == routes and len(calls) == 5
+        assert {i for i, side in calls if side == "post"} == {1, 2, 4}
+        torch.testing.assert_close(result["delta_log_ratio"][mask], expected)
+        torch.testing.assert_close(result["rm_scores"][mask], expected * rollout.student_q[mask])
+        assert not result["rm_scores"][~mask].any()
+        assert update.DIRECT_OPD_LOSS_MASK not in result
+        batch.batch.update(result, advantages=result["rm_scores"])
+        if step == 1:
+            run.actor.fail_vote = True
+            with pytest.raises(update.UpdateRejected):
+                run.update_actor(batch, step)
+            assert not run.eir_totals
+            run.actor.fail_vote = False
+            run.score(batch, resources, groups, step)
+        run.update_actor(batch, step)
+        prefix = "eir_3/pair_14/"
+        if step == 10:
+            assert run.diagnostics["eir_3/state_count"] == 30
+            assert run.diagnostics[prefix + "valid_count"] == 10
+            assert run.diagnostics[prefix + "all_mean_centered_cosine"] == pytest.approx(0)
+            assert run.diagnostics[prefix + "invalid_geometry_ratio"] == pytest.approx(2 / 3)
+            if select:
+                assert run.diagnostics["eir_3/fallback_ratio"] == pytest.approx(1 / 3)
+                assert run.diagnostics[prefix + "selected_count"] == 10
+                assert run.diagnostics[prefix + "selection_ratio"] == pytest.approx(1 / 3)
+                assert run.diagnostics[prefix + "selected_mean_angle_a_deg"] == pytest.approx(45)
+                assert run.diagnostics[prefix + "selected_mean_angle_b_deg"] == pytest.approx(45)
+                assert run.diagnostics[prefix + "selected_mean_absolute_angle_difference_deg"] == pytest.approx(0)
+                assert run.diagnostics[prefix + "selected_mean_reward_norm_a"] == pytest.approx(math.sqrt(2))
+                assert run.diagnostics[prefix + "selected_mean_reward_norm_b"] == pytest.approx(math.sqrt(2))
+                assert run.diagnostics[prefix + "selected_mean_averaged_reward_norm"] == pytest.approx(1)
+            else:
+                eir_keys = [key for key in run.diagnostics if key.startswith("eir_3/")]
+                assert not any("selected" in key or "fallback" in key for key in eir_keys)
+        else:
+            assert not any(k.startswith("eir_3/") for k in run.diagnostics)
+        if step == 7:
+            run.save(step)
+            trainer.actor_rollout_wg = MockActors()
+            run = training.DenseTraining(trainer, config, config)
+            run.restore()
+            assert run.committed_step == 7
+            assert run.eir_totals["state_count"] == run.eir_window["state_count"] == 21
+
+    run.save(11)
+    summary = json.loads((tmp_path / "global_step_11" / training.EIR_PAIR_SUMMARY).read_text())
+    assert summary["state_count"] == 33 and summary["step"] == 11
+    assert set(summary["pairs"]) == {"12", "14", "24"}
+    assert summary["pairs"]["14"]["valid_count"] == 11
+    if select:
+        assert summary["fallback_count"] == summary["pairs"]["14"]["selected_count"] == 11
+        assert summary["pairs"]["14"]["selected_sums"]["averaged_reward_norm"] == pytest.approx(11)
+    else:
+        assert "fallback_count" not in summary and "selected_count" not in summary["pairs"]["14"]
+
+
+def test_eir_angle_tie_uses_first_pair_id():
+    direction = torch.tensor([[1., -1., 1., -1.]])
+    shifts = {4: direction + 10, 2: direction + 5, 1: direction}
+    average = torch.stack(tuple(shifts.values())).mean(dim=0)
+    reward, totals = metrics.three_teacher_eir_reward(shifts, average, select=True)
+    torch.testing.assert_close(reward, (shifts[1] + shifts[2]) / 2)
+    assert totals["pair_12/selected_count"] == 1
+    assert totals["pair_14/selected_count"] == totals["pair_24/selected_count"] == 0
+    assert totals["fallback_count"] == 0
+
+
+def test_w2s_sampled_action_is_gathered_from_the_same_teacher_forward():
+    batch = student_think_batch()
+    # This terminal action is outside the Teacher vocabulary and is never a prefix ID.
+    batch.batch["responses"][0, 1] = batch.batch["input_ids"][0, -1] = DirectIDTeacher.config.vocab_size
+    rollout = training.frozen_from_batch(batch, direct_ids=True)
+    base = sequence.sequence_inputs(rollout, 8)
+    augmented = sequence.sequence_inputs(rollout, 8, include_sampled_action=True)
+    assert torch.equal(augmented["candidate_ids"][..., -1], rollout.responses)
+    assert rollout.responses[1, 0] not in rollout.topk_ids[1, 0]
+    calls = []
+    for inputs in (base, augmented):
+        teacher = DirectIDTeacher(0.001)
+        calls.append(teacher.calls)
+        replies = []
+
+        def rpc(shards, settings):
+            (shard,), ((revision, token_budget, logit_chunk_size),) = shards, settings
+            scores, codes = sequence.score_teacher_sequences(
+                teacher, shard, device="cpu", token_budget=token_budget, logit_chunk_size=logit_chunk_size,
+                vocab_size=teacher.config.vocab_size,
+            )
+            digest = update.dense_payload_digest(shard, sequence.INPUT_FIELDS)
+            replies.append(sequence.SequenceReply(0, revision, digest, scores, codes))
+            return [0]
+
+        report = {}
+        sequence.score_teacher_route(
+            inputs, rollout, SimpleNamespace(world_size=1, score_direct_opd_sequences=rpc),
+            pair=1, side="post", revision="test", report=report,
+            config=dict(teacher_rpc_sequences_per_rank=2, teacher_forward_token_budget=8,
+                        teacher_logit_chunk_size=2, rpc_timeout=3),
+            transport=SimpleNamespace(wait=lambda refs, **kwargs: (refs, []),
+                                      get=lambda ref, **kwargs: replies[ref]),
+        )
+        scores, codes = report[1, "post"]
+        if inputs is base:
+            expected = scores
+        else:
+            torch.testing.assert_close(scores[..., :-1], expected)
+            assert scores[0, 0, -1] == scores[0, 0, 0]
+            assert torch.isfinite(scores[1, 0, -1])
+            assert codes[0, 1, -1] == sequence.CANDIDATE_RANGE
+            assert torch.isnan(scores[0, 1, -1])
+    assert calls[0] == calls[1] and len(calls[0]) == 1
+
+
+def test_w2s_arms_keep_reward_scale_and_monitor_both_action_sets(tmp_path, monkeypatch):
+    shifts = {1: 2., 2: -4., 4: 11.}
+    batch = student_think_batch()
+    batch.batch["old_log_probs"] = torch.tensor([[-8., -9.], [-10., float("nan")]])
+    mask = batch.batch["response_mask"]
+    calls = []
+
+    def score_route(inputs, rollout, _group, *, pair, side, report, **kwargs):
+        ids = inputs["candidate_ids"]
+        calls.append((pair, side, ids.shape[-1]))
+        support = torch.tensor([1e-2, 1e-3, 1e-4, 1e-5, 1e-6] + [0.05] * 11).log()
+        delta = shifts[pair]
+        # JustRL and DeepMath receive the same reference tensor from the JustRL route.
+        pre = support if pair == 2 else support - 13.
+        values = pre + delta if side == "post" else pre
+        if ids.shape[-1] == 17:
+            sampled_delta = 12. if pair == 1 else delta
+            sampled_pre = -13. if pair == 2 else -25.
+            sample_value = sampled_pre + sampled_delta if side == "post" else sampled_pre
+            values = torch.cat((values, torch.tensor([sample_value])))
+        scores = torch.zeros_like(ids, dtype=torch.float32)
+        scores[rollout.response_mask] = values
+        if ids.shape[-1] == 17 and pair == 4 and side == "post":
+            scores[0, 1, -1] = float("nan")
+        report[pair, side] = (scores, torch.zeros_like(scores, dtype=torch.uint8))
+        return scores, f"{pair}_{side}"
+
+    monkeypatch.setattr(training, "score_teacher_route", score_route)
+    outputs = {}
+    for arm in ("W2S_AVG_3", "W2S_SUM_3"):
+        config = configuration.default_training_config(
+            "models", arm=arm, student_path="Qwen3-4B", dataset="train", prompts=2, responses=1,
+        )
+        trainer = SimpleNamespace(
+            actor_rollout_wg=SimpleNamespace(world_size=1),
+            config=SimpleNamespace(trainer=SimpleNamespace(default_local_dir=str(tmp_path / arm))),
+        )
+        routes = set(configuration.teacher_score_routes(config).values())
+        assert len(routes) == 5 and set(config["pairs"]) == {"1", "2", "4"}
+        groups = dict.fromkeys(configuration.worker_role(*route) for route in routes)
+        run = training.DenseTraining(trainer, config, config)
+        for step, expected_columns in ((1, 17), (9, 16), (10, 17), (11, 16)):
+            calls.clear()
+            result = run.score(batch, dict.fromkeys((1, 2, 4)), groups, step)
+            assert len(calls) == 5 and {width for _, _, width in calls} == {expected_columns}
+            assert not result["rm_scores"][~mask].any()
+            if expected_columns == 16:
+                assert not run.reward_risk_diagnostics
+                continue
+            outputs[arm] = result
+            stats = run.reward_risk_diagnostics
+            assert stats["weak_to_strong/topk/tail/ensemble/count"] == 48
+            assert stats["weak_to_strong/topk/tail/ensemble/mean"] == pytest.approx(3 if arm == "W2S_AVG_3" else 9)
+            assert stats["weak_to_strong/sampled/tail/ensemble/count"] == 2
+            assert stats["weak_to_strong/sampled/tail/ensemble/invalid_count"] == 1
+            assert stats["weak_to_strong/sampled/tail/ensemble/mean"] == pytest.approx(
+                19 / 3 if arm == "W2S_AVG_3" else 19,
+            )
+            assert stats["weak_to_strong/topk/dominance/mean"] == pytest.approx(11 / 17)
+            assert stats["weak_to_strong/topk/dominance/gt_0_5_ratio"] == 1
+            assert stats["weak_to_strong/sampled/dominance/mean"] == pytest.approx(12 / 27)
+            assert stats["weak_to_strong/sampled/dominance/invalid_count"] == 1
+            prefix = "weak_to_strong/topk/off_support/questa_nemotron/"
+            for label in ("1e-3_to_1e-2", "1e-4_to_1e-3", "1e-5_to_1e-4", "lt_1e-5"):
+                assert stats[prefix + label + "/count"] == 3
+            assert stats[prefix + "ge_1e-2/count"] == 36
+            lo = "weak_to_strong/sampled/off_support/justrl_deepseek/lt_1e-5/"
+            assert stats[lo + "count"] == 3
+            assert stats[lo + "student_probability_mean"] == pytest.approx(np.exp([-8., -9., -10.]).mean())
+            assert stats[lo + "abs_gt_10_ratio"] == 1
+    for name in ("delta_log_ratio", "rm_scores"):
+        torch.testing.assert_close(outputs["W2S_SUM_3"][name], 3 * outputs["W2S_AVG_3"][name])
+
+
+def test_reward_tail_risk_uses_signed_population_moments_and_strict_thresholds():
+    rewards = np.array([-10., -5., -3., 1., 2., 11.], dtype=np.float32)
+    stats = metrics._reward_tail_risk(rewards)
+    standardized = (rewards.astype(np.float64) - rewards.mean(dtype=np.float64)) / rewards.std(dtype=np.float64)
+    assert stats["mean"] == pytest.approx(rewards.mean())
+    assert stats["std"] == pytest.approx(rewards.std())
+    assert stats["kurtosis"] == pytest.approx((standardized**4).mean() - 3)
+    assert stats["abs_p99_over_p50"] == pytest.approx(np.quantile(abs(rewards), 0.99) / 4)
+    assert stats["abs_p99_9"] == pytest.approx(np.quantile(abs(rewards), 0.999))
+    assert stats["abs_gt_3_ratio"] == 3 / 6
+    assert stats["abs_gt_5_ratio"] == 2 / 6
+    assert stats["abs_gt_10_ratio"] == 1 / 6

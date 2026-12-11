@@ -8,7 +8,7 @@
 bash scripts/Multi-Direct-OPD.sh
 ~~~
 
-默认 E3，也可以传入 E1–E5、`JUSTRL_DEEPSCALER` 或 `DEEPSCALER_DEEPMATH`。每步 128 题，每题 4 条回答，默认 8 卡、seed 42。默认训练 300 步，每 20 步保存 checkpoint 并评测 AIME24/25。训练和验证输出上限分别为 2,048 和 32,768 token。此入口直接核对本地模型、tokenizer 和训练数据，使用步数上限和独立的 checkpoint 目录，无需填写实验配置、审计清单和准入 JSON。
+默认 E3，也可以传入 E1–E5 或 [README 中列出的训练臂名称](../README.md#实验与快速启动)。每步 128 题，每题 4 条回答，默认 8 卡、seed 42。默认训练 300 步，每 20 步保存 checkpoint 并评测 AIME24/25。训练和验证输出上限分别为 2,048 和 32,768 token。此入口直接核对本地模型、tokenizer 和训练数据，使用步数上限和独立的 checkpoint 目录，无需填写实验配置、审计清单和准入 JSON。
 
 默认入口沿用 S2D 的直接 ID 评分。日志会打印 `Dense Teacher scoring contract: s2d-direct-ids-v1`。每个状态的 Teacher 前缀来自 Student 的有效输入和已采样历史，保留 Student Position IDs。Teacher 在前缀末位置用原 Student Top-16 ID 读取 log-prob。Qwen3 的 `151667` 按同编号输出列处理，采样到该 ID 后，后续状态仍把原编号作为历史输入。词表越界、评分缺失或非有限分数会拒绝更新。这个设置只验证数值索引和评分，跨模型 ID 的 Token 语义仍可能不同。
 
@@ -109,9 +109,11 @@ bash scripts/direct_opd_train.sh E3 runs/e3.json
 
 ### 独立 Evaluation
 
-验证集 AIME24/25。留出 AIME26 和两份 HMMT，用已选并冻结的 HF 路径及 snapshot_sha256。先在目标环境确认 parquet reader 能读取 data_source，此前 PyArrow 19 读取随仓五份文件失败。此分支用 PyArrow 26.0.1 读取 AIME24/25 的 data_source，各有 30 行。每题 32 个唯一 Sample Index/请求 seed，按布尔 acc 算 Mean@32。八 DP rank CPU Smoke 每题分到各 rank 四个不同的 sample index，真实八卡需验请求和评分行。正式 Pass@K、主要检验、阈值和 checkpoint 选择由负责人登记。E0 直接用原 Student HF 快照，训练组可用下例导出。
+验证集为 AIME24/25。留出集按 AIME26、HMMT Nov 2025、HMMT Feb 2026、BeyondAIME 的顺序读取，用已选并冻结的 HF 路径及 snapshot_sha256。随仓 Parquet 已用 PyArrow 21 核对读取。每题 32 个唯一 Sample Index/请求 seed，按布尔 acc 算 Mean@32。八 DP rank CPU Smoke 每题分到各 rank 四个不同的 sample index，真实八卡需验请求和评分行。正式 Pass@K、主要检验、阈值和 checkpoint 选择由负责人登记。E0 直接用原 Student HF 快照，训练组可用下例导出。
 
 负责人为 E0–E3 签发同一个 `schema: 1` Evaluation 清单。顶层 `splits` 包含 `validation` 和 `heldout`。每个 split 登记 `dataset_sha256`（按 loader 文件顺序）、`prompt_keys`（整个题集，由 `stable_prompt_key(data_source, raw_prompt)` 生成）、`base_seed`、`request_seeds`（32 项，按 Sample Index，沿用现有 `(base_seed + index) % 2**31`）。入口在读评测数据前核对字节哈希和 base seed，在生成前核对各请求实际 seed，最后核对题键全集与评分行。输出记录同一清单 SHA，汇总配对时可复核。保留 `TEST_DATASET` 路径覆盖以支持服务器部署，内容和顺序必须与清单一致。
+
+将已有的三套留出评测扩为四套时，在 `heldout.dataset_sha256` 末尾追加 `eval/beyondaime.parquet` 的 SHA-256，在 `heldout.prompt_keys` 加入用该文件 `data_source` 和 `prompt` 计算的 100 个题键，再更新 `EVALUATION_MANIFEST_SHA256`。使用旧清单复跑三套留出评测时，可通过 `TEST_DATASET` 指定原文件列表。
 
 ~~~bash
 "$PYTHON_BIN" -m verl.model_merger merge --backend fsdp \

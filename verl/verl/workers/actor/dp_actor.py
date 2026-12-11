@@ -41,6 +41,7 @@ from verl.utils.torch_functional import logprobs_from_logits
 from verl.utils.ulysses import gather_outputs_and_unpad, ulysses_pad, ulysses_pad_and_slice_inputs
 from verl.workers.actor import BasePPOActor
 from verl.workers.config import ActorConfig
+from verl.workers.reward_model.direct_opd_update import DIRECT_OPD_LOSS_MASK
 
 __all__ = [
     "DataParallelPPOActor",
@@ -1364,6 +1365,8 @@ class DataParallelPPOActor(BasePPOActor):
             select_keys.append("ref_log_prob")
         if js_token_filter_enabled:
             select_keys.append("js_token_selection_mask")
+        if DIRECT_OPD_LOSS_MASK in data.batch.keys():
+            select_keys.append(DIRECT_OPD_LOSS_MASK)
         # Include pre-computed IS weights if present in batch
         # Weights are computed centrally in trainer and added to batch when algorithm.rollout_is=True
         if "rollout_is_weights" in data.batch.keys():
@@ -1426,6 +1429,7 @@ class DataParallelPPOActor(BasePPOActor):
                     micro_batch_metrics = {}
                     model_inputs = {**micro_batch.batch, **micro_batch.non_tensor_batch}
                     response_mask = model_inputs["response_mask"]
+                    loss_response_mask = model_inputs.get(DIRECT_OPD_LOSS_MASK, response_mask)
                     old_log_prob = model_inputs["old_log_probs"]
                     advantages = model_inputs["advantages"]
                     js_token_mask = None
@@ -1433,7 +1437,7 @@ class DataParallelPPOActor(BasePPOActor):
                         js_token_mask = model_inputs["js_token_selection_mask"].bool()
 
                     reward_response_mask, kl_response_mask = _split_token_loss_masks(
-                        response_mask, js_token_mask, self.config.get("token_mask_scope", "both")
+                        loss_response_mask, js_token_mask, self.config.get("token_mask_scope", "both")
                     )
                     if js_token_filter_enabled:
                         valid_token_count = response_mask.sum().clamp_min(1)
@@ -1540,7 +1544,7 @@ class DataParallelPPOActor(BasePPOActor):
                     if entropy_coeff != 0:
                         entropy_loss = agg_loss(
                             loss_mat=entropy,
-                            loss_mask=response_mask if js_token_mask is None else response_mask * js_token_mask,
+                            loss_mask=loss_response_mask if js_token_mask is None else loss_response_mask * js_token_mask,
                             loss_agg_mode=loss_agg_mode,
                         )
 

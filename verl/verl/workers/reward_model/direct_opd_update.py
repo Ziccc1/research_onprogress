@@ -76,6 +76,7 @@ def _hash_json(value) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+DIRECT_OPD_LOSS_MASK = "direct_opd_loss_mask"
 SCORED_PAYLOAD_FIELDS = (
     "input_ids",
     "responses",
@@ -98,6 +99,13 @@ def dense_payload_digest(batch, fields=(*SCORED_PAYLOAD_FIELDS, "advantages", "r
     return digest.hexdigest()
 
 
+def scored_payload_digest(batch, *extra_fields):
+    fields = (*SCORED_PAYLOAD_FIELDS, *extra_fields)
+    if DIRECT_OPD_LOSS_MASK in batch:
+        fields = (*fields, DIRECT_OPD_LOSS_MASK)
+    return dense_payload_digest(batch, fields)
+
+
 def actor_payload_digest(data):
     """Validate the loss inputs before voting or entering the Actor collective."""
     batch, meta = data.batch, data.meta_info
@@ -109,6 +117,13 @@ def actor_payload_digest(data):
     ):
         raise ValueError("Invalid Actor temperature or KL coefficient")
     mask = batch["response_mask"].bool()
+    if DIRECT_OPD_LOSS_MASK in batch:
+        loss_mask = batch[DIRECT_OPD_LOSS_MASK]
+        if (
+            loss_mask.dtype != torch.bool or loss_mask.shape != mask.shape
+            or (loss_mask & ~mask.to(loss_mask.device)).any().item()
+        ):
+            raise ValueError("Expected a boolean Direct-OPD loss mask over valid response states")
     candidate_shape = batch["student_top_k_ids"].shape
     for name, shape in (
         ("old_log_probs", mask.shape),
@@ -118,7 +133,7 @@ def actor_payload_digest(data):
         value = batch[name]
         if value.shape != shape or not value.isfinite()[mask.to(value.device)].all().item():
             raise ValueError(f"Invalid Actor loss input: {name}")
-    return _hash_json((dense_payload_digest(batch), temperature, kl_coef))
+    return _hash_json((scored_payload_digest(batch, "advantages", "ref_log_prob"), temperature, kl_coef))
 
 
 @dataclass(frozen=True)

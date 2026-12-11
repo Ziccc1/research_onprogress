@@ -21,15 +21,27 @@ from pathlib import Path
 from .direct_opd_mapping import CONTRACT
 
 TRAINING_PAIRS = {"E1": ("1",), "E2": ("2",), "E3": ("1", "2")}
+CENTERED_COSINE_THRESHOLDS = {"E3_CENTERED_COSINE_NEG02": -0.2, "E3_CENTERED_COSINE_NEG04": -0.4}
+EIR_THREE_TEACHERS = ("1", "2", "4")
+EIR_THREE_TEACHER_MODES = {"EIR_AVG_3": "average", "EIR_ANGLE": "angle"}
+WEAK_TO_STRONG_AGGREGATIONS = {"W2S_AVG_3": "average", "W2S_SUM_3": "sum"}
 DEFAULT_TRAINING_PAIRS = TRAINING_PAIRS | {
     "E4": ("1", "2", "3"),
     "E5": ("1", "2", "3", "4"),
+    "SOFT_TOKENWISE_EIR": ("1", "2", "3", "4"),
+    "TOKENWISE_EIR": ("1", "2", "3", "4"),
+    "RANDOM_TOKENWISE_EIR": ("1", "2", "3", "4"),
+    "DYNAMIC_EIR": ("1", "2", "3", "4"),
+    "DYNAMIC_EIR_MASK": ("1", "2", "3", "4"),
+    "JUSTRL_QUESTA": TRAINING_PAIRS["E3"],
     "JUSTRL_DEEPSCALER": ("1", "3"),
-    "DEEPSCALER_DEEPMATH": ("3", "4"),
     "JUSTRL_DEEPMATH": ("1", "4"),
     "QUESTA_DEEPSCALER": ("2", "3"),
     "QUESTA_DEEPMATH": ("2", "4"),
-}
+    "DEEPSCALER_DEEPMATH": ("3", "4"),
+} | dict.fromkeys(CENTERED_COSINE_THRESHOLDS, TRAINING_PAIRS["E3"]) | dict.fromkeys(
+    EIR_THREE_TEACHER_MODES | WEAK_TO_STRONG_AGGREGATIONS, EIR_THREE_TEACHERS,
+)
 SEQUENTIAL_PAIR_ORDERS = {"JUSTRL_THEN_QUESTA": (1, 2), "QUESTA_THEN_JUSTRL": (2, 1)}
 S2D_DIRECT_IDS = "s2d-direct-ids-v1"
 
@@ -58,7 +70,9 @@ def teacher_score_routes(config):
     return routes
 
 
-def default_training_config(model_root, *, arm, student_path, dataset, prompts, responses):
+def default_training_config(
+    model_root, *, arm, student_path, dataset, prompts, responses, teacher_selection_interval=20, soft_pair_tau=0.2,
+):
     """Use the default snapshots without reading an experiment manifest."""
     order = SEQUENTIAL_PAIR_ORDERS.get(arm)
     pair_ids = DEFAULT_TRAINING_PAIRS.get(arm) if order is None else TRAINING_PAIRS["E3"]
@@ -96,8 +110,27 @@ def default_training_config(model_root, *, arm, student_path, dataset, prompts, 
         "teacher_forward_token_budget": 32768,
         "teacher_logit_chunk_size": 64,
     }
+    if arm == "SOFT_TOKENWISE_EIR":
+        if type(soft_pair_tau) not in (int, float) or not math.isfinite(soft_pair_tau) or soft_pair_tau <= 0:
+            raise ValueError("soft_pair_tau must be a finite positive number")
+        config["soft_pair_tau"] = float(soft_pair_tau)
+    if arm in ("TOKENWISE_EIR", "RANDOM_TOKENWISE_EIR"):
+        config["tokenwise_pair_selection"] = True
+    if arm == "RANDOM_TOKENWISE_EIR":
+        config["shuffle_tokenwise_pairs"] = True
+    if arm in ("DYNAMIC_EIR", "DYNAMIC_EIR_MASK"):
+        if type(teacher_selection_interval) is not int or teacher_selection_interval < 1:
+            raise ValueError("teacher_selection_interval must be a positive integer")
+        config["teacher_selection_interval"] = teacher_selection_interval
+        config["dynamic_reward_mask"] = arm == "DYNAMIC_EIR_MASK"
     if order is not None:
         config["pair_schedule"] = ((150, order[0]), (300, order[1]))
+    if arm in CENTERED_COSINE_THRESHOLDS:
+        config["centered_cosine_threshold"] = CENTERED_COSINE_THRESHOLDS[arm]
+    if arm in EIR_THREE_TEACHER_MODES:
+        config["eir_three_teacher_mode"] = EIR_THREE_TEACHER_MODES[arm]
+    if arm in WEAK_TO_STRONG_AGGREGATIONS:
+        config["weak_to_strong_aggregation"] = WEAK_TO_STRONG_AGGREGATIONS[arm]
     return config
 
 

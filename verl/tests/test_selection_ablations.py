@@ -31,6 +31,7 @@ from verl.workers.actor.dp_actor import (
     _split_token_loss_masks,
 )
 from verl.workers.config.actor import ActorConfig
+from verl.workers.reward_model.direct_opd_update import DIRECT_OPD_LOSS_MASK
 
 
 def actor_config(**kwargs):
@@ -145,7 +146,8 @@ def test_real_actor_update_routes_and_normalizes_each_gradient(monkeypatch, scop
     def forward(*args, **kwargs):
         return None, sampled_logp, None, reward_logits
 
-    def capture_step():
+    def capture_step(*, dense_commit):
+        assert not dense_commit
         captured["reward"] = reward_logits.grad.clone()
         captured["kl"] = sampled_logp.grad.clone()
         return torch.tensor(0.0)
@@ -191,6 +193,57 @@ def test_real_actor_update_routes_and_normalizes_each_gradient(monkeypatch, scop
     assert metrics["actor/kl_token_keep_ratio"][0] == pytest.approx(kl_mask.sum().item() / 5)
 
 
+@pytest.mark.parametrize("keep_any", [True, False])
+def test_dense_direct_opd_state_mask_applies_to_each_actor_loss(monkeypatch, keep_any):
+    monkeypatch.setattr(dp_actor, "get_device_id", lambda: "cpu")
+    actor = object.__new__(DataParallelPPOActor)
+    actor.config = actor_config(use_kl_loss=True, kl_loss_coef=0.7, entropy_coeff=0.1, use_dynamic_bsz=True)
+    actor.ulysses_sequence_parallel_size = 1
+    actor.actor_module = torch.nn.Module()
+    reward_logits = torch.nn.Parameter(torch.full((2, 3, 2), -1.0))
+    sampled_logp = torch.nn.Parameter(torch.full((2, 3), -0.5))
+    entropy = torch.nn.Parameter(torch.ones(2, 3))
+    actor.actor_optimizer = torch.optim.SGD([reward_logits, sampled_logp, entropy], lr=0.01)
+    valid = torch.tensor([[1, 1, 1], [1, 1, 0]], dtype=torch.bool)
+    loss_mask = torch.tensor([[True, False, False], [False, True, False]]) if keep_any else torch.zeros_like(valid)
+    captured = {}
+
+    def forward(model_inputs, **kwargs):
+        rows = model_inputs["responses"][:, 0]
+        torch.testing.assert_close(model_inputs["response_mask"], valid[rows])
+        return entropy[rows], sampled_logp[rows], None, reward_logits[rows]
+
+    def capture_step(*, dense_commit):
+        assert dense_commit
+        for name, parameter in (("reward", reward_logits), ("kl", sampled_logp), ("entropy", entropy)):
+            captured[name] = parameter.grad.clone()
+        return torch.tensor(0.0)
+
+    actor._forward_micro_batch = forward
+    actor._optimizer_step = capture_step
+    batch = DataProto.from_dict(
+        tensors={
+            "responses": torch.arange(2)[:, None].expand(-1, 3),
+            "response_mask": valid,
+            DIRECT_OPD_LOSS_MASK: loss_mask,
+            "input_ids": torch.zeros(2, 4, dtype=torch.long),
+            "attention_mask": torch.ones(2, 4, dtype=torch.bool),
+            "position_ids": torch.zeros(2, 4, dtype=torch.long),
+            "old_log_probs": torch.full((2, 3), -0.5),
+            "advantages": torch.ones(2, 3, 2),
+            "ref_log_prob": torch.full((2, 3), -0.9),
+        },
+        meta_info={"temperature": 1.0, "dense_update_token": ("1", "digest")},
+    )
+    metrics = actor.update_policy(batch)
+    weight = loss_mask.float() / loss_mask.sum().clamp_min(1)
+    torch.testing.assert_close(captured["reward"], -weight.unsqueeze(-1).expand_as(reward_logits))
+    torch.testing.assert_close(captured["kl"], 0.7 * (1 - torch.exp(torch.tensor(-0.4))) * weight)
+    torch.testing.assert_close(captured["entropy"], -0.1 * weight)
+    if not keep_any:
+        assert metrics["student/policy_loss"] == [0.0]
+
+
 @pytest.mark.parametrize("field,value", [("token_selection_score", "bad"), ("token_mask_scope", "bad")])
 def test_config_rejects_unknown_options(field, value):
     with pytest.raises(ValueError, match=field):
@@ -223,7 +276,11 @@ def test_teachability_worker_preserves_dense_reward_without_divergence(monkeypat
 
     monkeypatch.setattr(dp_actor, "_compute_topk_divergence", unexpected_divergence)
     baseline = actor.compute_delta_opd_reward(data)
-    actor.config = actor_config(token_selection_score="teachability", js_token_selection_aggregation="rollout-agg", js_token_filter_enabled=True)
+    actor.config = actor_config(
+        token_selection_score="teachability",
+        js_token_selection_aggregation="rollout-agg",
+        js_token_filter_enabled=True,
+    )
     ta_output = actor.compute_delta_opd_reward(data)
     for key in ("rm_scores", "delta_log_ratio"):
         torch.testing.assert_close(ta_output.batch[key], baseline.batch[key])

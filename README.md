@@ -1,58 +1,83 @@
-# Multi-Direct-OPD
+# EIR / Multi-Direct-OPD
 
-在 Qwen3-1.7B 的 rollout 上，等权平均多组 teacher 的 post-RL 与 pre-RL log-prob 差，用于 Dense Direct-OPD 训练。
+基于 [Direct-OPD](https://arxiv.org/pdf/2607.05394) 的多 Teacher 集成隐式奖励蒸馏框架（Ensemble Implicit Reward）。项目在 `Qwen3-1.7B` 的 on-policy rollout 和 Top-16 候选 token 上，计算多个 Teacher 的 post-RL 与 pre-RL log-prob 差（隐式奖励 $\Delta = \log p_{\text{post}} - \log p_{\text{pre}}$），探索从**静态多 Teacher 集成**到基于 Reward Geometry 的**动态 Teacher Pair 选择（Dynamic EIR）**。
 
-## 双 Teacher 对照
+## 模型配置
 
-| 训练臂 | Teacher |
-|---|---|
-| `JUSTRL_DEEPSCALER` | JustRL-DeepSeek + DeepScaleR-1.5B-Preview |
-| `DEEPSCALER_DEEPMATH` | DeepScaleR-1.5B-Preview + DeepMath-1.5B |
+- **Student**：`Qwen3-1.7B`
+- **Teacher 池（共 4 个 Teacher，复用对应 Reference，物理最多评分 6 个 checkpoint）**：
+  - `1` JustRL-DeepSeek-1.5B（Ref：`DeepSeek-R1-Distill-Qwen-1.5B`）
+  - `2` QuestA-Nemotron-1.5B（Ref：`OpenMath-Nemotron-1.5B`）
+  - `3` DeepScaleR-1.5B-Preview（共用 `DeepSeek-R1-Distill-Qwen-1.5B`）
+  - `4` DeepMath-1.5B（共用 `DeepSeek-R1-Distill-Qwen-1.5B`）
 
-两臂固定 DeepScaleR，对两个 Teacher 的 log-prob 差各赋 0.5 权重。每批评分三个 checkpoint，包括共用的 DeepSeek-R1-Distill-Qwen-1.5B reference。默认使用相同的 Student 初始化、训练数据和 seed 42。两臂各有独立的实验名、日志和 checkpoint 目录。
+默认模型目录布局为 `models/<模型名>/<revision>`（可通过 `MODEL_ROOT`、`TRAIN_DATASET` 覆盖）。环境配置与数据/模型准备见 [Setup](docs/setup.md)。
 
-在项目根目录运行，两臂默认各训练 300 步，每 20 步保存 checkpoint 并评测 AIME24/25。首次评测在第 20 步，最后一次在第 300 步。
+## 实验与快速启动
+
+所有默认 Direct-ID 训练均通过 `scripts/Multi-Direct-OPD.sh <ARM>` 从仓库根目录启动，默认训练 300 步、seed 42、每 20 步保存 checkpoint 并评测 AIME24/25（可用 `TOTAL_TRAINING_STEPS`、`SAVE_FREQ`、`TEST_FREQ`、`LOGGER` 覆盖）。
+
+| 实验系列 | 训练臂（`ARM`） | 说明 |
+|---|---|---|
+| **Weak-to-Strong OPD** | `W2S_AVG_3`, `W2S_SUM_3` | Qwen3-4B Student，JustRL、QuestA、DeepMath 每步评分并复用 Reference。分别对三份原始隐式奖励取均值或求和。 |
+| **三 Teacher EIR** | `EIR_AVG_3`, `EIR_ANGLE` | JustRL、QuestA、DeepMath 每步评分。Avg-3 等权平均三份原始奖励。Angle 逐位置选择融合向量与两位教师的绝对夹角差最小的 Pair，再平均两份原始奖励。 |
+| **Dynamic EIR** | `DYNAMIC_EIR`, `DYNAMIC_EIR_MASK` | 同时挂载 4 个 Teacher，常规步仅激活 2 个；按 `TEACHER_SELECTION_INTERVAL`（默认 20）在当前训练批上探测 6 组 Pair 的 state-wise centered cosine，选择均值绝对值最小（最接近正交）的组合于下一步切换。`MASK` 版额外将激活组合中 `cos < -0.2` 位置的隐式奖励置零（保持原 loss 分母与 KL/熵项不变）。 |
+| **逐位置 Random 对照** | `RANDOM_TOKENWISE_EIR` | 将当前训练 batch 的 Local Pair 标签在有效位置间随机打乱，精确匹配当批 Pair 和教师用量。随机排列由训练 seed 和全局步数决定。 |
+| **逐位置 Soft EIR** | `SOFT_TOKENWISE_EIR` | 每个有效位置用 `softmax(-abs(centered cosine) / τ)` 对六组原始 Pair 平均奖励加权。余弦未定义的 Pair 权重为零，六组均无定义时取均匀权重。 |
+| **逐位置 EIR** | `TOKENWISE_EIR` | 每步评分四个 Teacher，在每个有效回复位置选取 Centered Cosine 绝对值最小的 Pair，当步等权平均其原始 Top-16 隐式奖励。并列取最小 Pair ID，六组均无定义时回退至 JustRL + QuestA。 |
+| **双 Teacher 对照** | `JUSTRL_QUESTA`, `JUSTRL_DEEPSCALER`, `JUSTRL_DEEPMATH`, `QUESTA_DEEPSCALER`, `QUESTA_DEEPMATH`, `DEEPSCALER_DEEPMATH` | 固定两两组合，等权平均隐式奖励。 |
+| **Scaling / 单 Teacher** | `E1`–`E5` | 单 Teacher 基线（`E1`/`E2`）及 2/3/4 Teacher 等权集成（`E3`/`E4`/`E5`）。 |
+| **冲突过滤 / 顺序训练** | `E3_CENTERED_COSINE_NEG02`, `E3_CENTERED_COSINE_NEG04`, `JUSTRL_THEN_QUESTA`, `QUESTA_THEN_JUSTRL` | 在 JustRL + QuestA 上按 centered cosine 阈值过滤 loss 位置，或前后半程顺序切换 Teacher。 |
+
+常用启动示例：
 
 ```bash
-bash scripts/Multi-Direct-OPD.sh JUSTRL_DEEPSCALER
-bash scripts/Multi-Direct-OPD.sh DEEPSCALER_DEEPMATH
-```
+# JustRL、QuestA、DeepMath 三教师实验
+bash scripts/Multi-Direct-OPD.sh EIR_AVG_3
+bash scripts/Multi-Direct-OPD.sh EIR_ANGLE
 
-## Scaling 实验
+# Dynamic EIR（默认 SwanLab，可通过 TEACHER_SELECTION_INTERVAL 调整探测间隔）
+bash scripts/Multi-Direct-OPD.sh DYNAMIC_EIR
+bash scripts/Multi-Direct-OPD.sh DYNAMIC_EIR_MASK
 
-| 实验 | Teacher | 每批实际评分的 checkpoint 数 |
-|---|---|---:|
-| E3 | JustRL-DeepSeek + QuestA-Nemotron | 4 |
-| E4 | E3 + DeepScaleR-1.5B-Preview | 5 |
-| E5 | E4 + DeepMath-1.5B | 6 |
+# 逐位置 EIR（SwanLab 每步记录各 Pair 占有效位置的比例）
+bash scripts/train_tokenwise_eir.sh
 
-JustRL、DeepScaleR 和 DeepMath 共用 DeepSeek-R1-Distill-Qwen-1.5B，每批只评分一次。QuestA 使用自己的 OpenMath-Nemotron-1.5B。可通过 `training/teacher_scoring_checkpoint_count` 核对上表。 [DeepScaleR](https://huggingface.co/agentica-org/DeepScaleR-1.5B-Preview) · [DeepMath](https://huggingface.co/zwhe99/DeepMath-1.5B)
+# Random、Soft 0.1 和 Soft 0.3 各自放在独立的 8 卡节点
+bash scripts/train_random_tokenwise_eir.sh
+SOFT_PAIR_TAU=0.1 bash scripts/train_soft_tokenwise_eir.sh
+SOFT_PAIR_TAU=0.3 bash scripts/train_soft_tokenwise_eir.sh
 
-E3–E5 默认也训练 300 步，每 20 步保存并评测 AIME24/25。可用 `TOTAL_TRAINING_STEPS`、`SAVE_FREQ` 和 `TEST_FREQ` 覆盖默认值。
-
-```bash
+# 静态双 Teacher / Scaling 对照
 bash scripts/Multi-Direct-OPD.sh E3
-bash scripts/Multi-Direct-OPD.sh E4
-bash scripts/Multi-Direct-OPD.sh E5
+bash scripts/Multi-Direct-OPD.sh JUSTRL_DEEPSCALER
 ```
 
-## 模型与脚本
+### 三教师几何统计
 
-沿用 E3 的模型与训练数据。使用默认布局 `models/<模型名>/<revision>`，或设置 `MODEL_ROOT` 和 `TRAIN_DATASET`。新模型可以按以下命令下载。已有环境与数据准备见 [Setup](docs/setup.md)。
+Angle 在 Student Top-16 上逐位置计算 FP32 几何量，余弦截断到 `[-1, 1]` 后求夹角，记录单位为度。任一教师的中心化奖励范数或中心化融合向量的范数不超过 `1e-6` 时，该 Pair 在该位置无效。并列时取最小 Pair ID，三组全无效时使用三教师原始奖励均值。
+
+SwanLab 在 `eir_3/pair_{12,14,24}/` 下每 10 步记录当窗口的整体均值、有效计数和无效率。Angle 还记录选中位置的均值、选中数和选中比例，以及 `eir_3/fallback_ratio`。选中、无效及回退比例以全部有效回复位置为分母。整体均值以该 Pair 几何有效的位置为分母，选中均值以该 Pair 的选中位置为分母。每个 checkpoint 内的 `eir_pair_summary.json` 保存到该步为止的累计计数、总和和均值，续跑时累计接续。
+
+### Weak-to-Strong 奖励诊断
 
 ```bash
-deepscaler_rev=e3f524ce413a296b4d388e7560dd5c82c1c56725
-deepmath_rev=e234ce1e7ca64e982a586e97c3411e2f75da9068
-hf download agentica-org/DeepScaleR-1.5B-Preview --revision "$deepscaler_rev" \
-  --local-dir "${MODEL_ROOT:-models}/DeepScaleR-1.5B-Preview/$deepscaler_rev"
-hf download zwhe99/DeepMath-1.5B --revision "$deepmath_rev" \
-  --local-dir "${MODEL_ROOT:-models}/DeepMath-1.5B/$deepmath_rev"
+# 在两个独立节点分别执行
+bash scripts/Multi-Direct-OPD.sh W2S_AVG_3
+bash scripts/Multi-Direct-OPD.sh W2S_SUM_3
 ```
 
-- `scripts/Multi-Direct-OPD.sh` 启动默认 Direct-ID 训练，支持 E1–E5、双 Teacher 对照和两个顺序训练实验。
-- `scripts/direct_opd_train.sh` 启动登记版 E1–E3。配置与复现命令见 [运行手册](docs/TRAINING_RUNBOOK.md)。
-- `scripts/convert_fsdp_to_hf.sh` 导出 checkpoint，`scripts/eval.sh` 运行独立评测。
+默认 Student 路径为 `$MODEL_ROOT/Qwen3-4B/3101254bbe4169895668a0e7653c3fd1f313576e`，可用 `ACTOR_MODEL_PATH` 指向集群上的同一 Qwen3-4B 快照。Teacher 池为 JustRL、QuestA 和 DeepMath，每步评分三个 Teacher 和两个不同的 Reference。[Qwen3-4B 快照](https://huggingface.co/Qwen/Qwen3-4B/tree/3101254bbe4169895668a0e7653c3fd1f313576e)
 
-训练与评测默认记录到 WandB。Reward 分布、Student 和效率指标每步记录，Reward Geometry 每 10 步记录。验证保留 `avg@32`、`pass@32` 和逐样本结果。 [指标口径](docs/TRAINING_RUNBOOK.md#wandb-监控)
+相同 rollout 上，Sum3 的原始融合奖励与 Student 概率加权后的优势均为 Avg3 的三倍，奖励经理直接传递 Dense 奖励，`token_reward_direct` 只乘 response mask。Student 权重在 Top-16 上归一化，自适应 KL 按加权奖励均值的符号调整。
 
-项目基于 Direct-OPD 与 S2D-OPD。 [Direct-OPD](https://github.com/BytedTsinghua-SIA/Direct-OPD) · [S2D-OPD](https://github.com/Luli3220/S2D-OPD) · [许可证](LICENSE)
+SwanLab 按 `weak_to_strong/topk/` 和 `weak_to_strong/sampled/` 分别记录 `tail/`、`off_support/` 和 `dominance/`。Step 0 来自首次 Actor 更新前的训练 rollout，后续第 10、20、… 步使用对应训练批次的更新前统计。诊断批次的同一次 Teacher forward 同时读出 Top-16 和实际采样 token 的 log-prob。两套统计只计有效回复位置，Student Probability 使用同次 Student 评分的全词表概率。
+
+Tail 对每位 Teacher 及实际的融合奖励记录均值、总体标准差、Fisher excess kurtosis、绝对值分位数及尾部比例。Off-support 按每位 Teacher 的 `max(P_post, P_pre)` 分桶，阈值相等时归入较高的桶，桶内峰度针对绝对奖励。Dominance 使用三个原始奖励的绝对值，分母加 `1e-8`。空桶保留计数，零方差或中位数为零时省略对应的未定义指标。无法取得 Teacher 评分的采样位置在相应指标中计入 `invalid_count`。
+
+## 评测与文档
+
+- **权重导出与独立评测**：`scripts/convert_fsdp_to_hf.sh` 导出 HF 权重，`scripts/eval.sh` / `scripts/eval_beyondaime.sh` 运行留出集评测（AIME26、HMMT、BeyondAIME）。
+- **详细文档**：[环境与数据准备](docs/setup.md) · [训练运行手册与指标口径](docs/TRAINING_RUNBOOK.md) · [方法规范](research/METHOD_SPECIFICATION.md) · [指标字典](docs/METRIC_DICTIONARY.md)
+
+项目基于 [Direct-OPD](https://github.com/BytedTsinghua-SIA/Direct-OPD) 与 [S2D-OPD](https://github.com/Luli3220/S2D-OPD) 构建，详见 [LICENSE](LICENSE)。

@@ -39,6 +39,7 @@ eval/
   aime26.parquet
   hmmt_nov_2025.parquet
   hmmt_feb_2026.parquet
+  beyondaime.parquet
 ```
 
 Download the model weights from [Qwen3-1.7B](https://huggingface.co/Qwen/Qwen3-1.7B), [JustRL-DeepSeek-1.5B](https://huggingface.co/hbx/JustRL-DeepSeek-1.5B), and [DeepSeek-R1-Distill-Qwen-1.5B](https://huggingface.co/deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B). The processed evaluation files are already included.
@@ -203,13 +204,22 @@ ranks across the rollout.
 
 ## Held-out evaluation
 
-Evaluate a Hugging Face-format model on AIME26 and the two HMMT sets:
+The default held-out suite includes AIME26, the two HMMT sets, and BeyondAIME. The bundled BeyondAIME file contains all 100 official test problems in source order with the same boxed-answer prompt and rule-grading format used by AIME and HMMT. [Official BeyondAIME dataset and CC0 license](https://huggingface.co/datasets/ByteDance-Seed/BeyondAIME/blob/c705198ae1043810b1e1693bd879250b51a7a523/README.md)
+
+Set the evaluation manifest, checkpoint registration, and seed as described in the [training runbook](TRAINING_RUNBOOK.md#独立-evaluation). Then evaluate a Hugging Face-format model.
 
 ```bash
-bash scripts/eval.sh /path/to/model
+EVALUATION_SPLIT=heldout bash scripts/eval.sh /path/to/model
 ```
 
-The evaluation launcher uses the same rollout and validation path as training with `VAL_ONLY=True`. Use `TEST_DATASET` to select a subset or `VAL_N` to change the number of sampled responses per problem.
+The launcher uses the training validation path with `VAL_ONLY=True` and generates 32 responses per problem. A `TEST_DATASET` override must match the files and order in the registered split.
+
+To evaluate BeyondAIME on its own, pass the local Hugging Face checkpoint directory to the standalone launcher. It saves the generated evaluation manifest alongside the run outputs and reports `val/beyondaime/avg@32` and `val/beyondaime/pass@32` through the same evaluation path. It defaults to seed 42. Set `EVALUATION_SEED` to match the earlier run when comparing results.
+
+```bash
+LOGGER="['console','swanlab']" EXPERIMENT_NAME=my_checkpoint_beyondaime \
+  bash scripts/eval_beyondaime.sh /path/to/model
+```
 
 ## Notes
 

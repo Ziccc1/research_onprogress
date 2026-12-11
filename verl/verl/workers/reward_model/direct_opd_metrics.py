@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Offline Direct-OPD research metrics. No metric participates in training."""
+"""Geometry and research metrics for Direct-OPD rewards."""
 
 import hashlib
 import json
@@ -24,6 +24,8 @@ from itertools import combinations
 
 import numpy as np
 import torch
+
+from .direct_opd_config import EIR_THREE_TEACHERS
 
 PENDING_DEFINITION = "PENDING_DEFINITION"
 PENDING = frozenset({9, 11, 14, 32, 33, 34, 35, 36, 37, 38, 39, 41, 42})
@@ -168,6 +170,118 @@ def reward_sample_metrics(reward, response_mask):
     return result
 
 
+_RISK_CHUNK_SIZE = 262144
+_SUPPORT_LOG_EDGES = np.log(np.array([1e-5, 1e-4, 1e-3, 1e-2])).astype(np.float32)
+_SUPPORT_BUCKETS = ("lt_1e-5", "1e-5_to_1e-4", "1e-4_to_1e-3", "1e-3_to_1e-2", "ge_1e-2")
+
+
+def weak_to_strong_reward(shifts, aggregation):
+    values = iter(shifts.values())
+    combined = next(values).clone()
+    for value in values:
+        combined.add_(value)
+    return combined.div_(len(shifts)) if aggregation == "average" else combined
+
+
+def _reward_moments(values):
+    mean = float(values.mean(dtype=np.float64))
+    squared_sum = fourth_sum = 0.0
+    for start in range(0, values.size, _RISK_CHUNK_SIZE):
+        centered = values[start:start + _RISK_CHUNK_SIZE].astype(np.float64) - mean
+        squared = np.square(centered)
+        squared_sum += float(squared.sum())
+        fourth_sum += float(np.square(squared).sum())
+    variance = squared_sum / values.size
+    moments = {"mean": mean, "std": math.sqrt(variance)}
+    if variance > 0:
+        moments["kurtosis"] = (fourth_sum / values.size) / variance**2 - 3.0
+    return moments
+
+
+def _extreme_reward_ratios(magnitudes):
+    return {f"abs_gt_{edge}_ratio": float((magnitudes > edge).mean()) for edge in (3, 5, 10)}
+
+
+def _reward_tail_risk(rewards):
+    finite = rewards[np.isfinite(rewards)]
+    metrics = {"count": finite.size, "invalid_count": rewards.size - finite.size}
+    if finite.size:
+        magnitudes = np.abs(finite)
+        metrics.update(_reward_moments(finite))
+        quantiles = np.quantile(magnitudes, (0.5, 0.95, 0.99, 0.999))
+        metrics.update(zip(("abs_p50", "abs_p95", "abs_p99", "abs_p99_9"), map(float, quantiles), strict=True))
+        if quantiles[0] > 0:
+            metrics["abs_p99_over_p50"] = float(quantiles[2] / quantiles[0])
+        metrics.update(_extreme_reward_ratios(magnitudes))
+    return metrics
+
+
+def _off_support_risk(rewards, log_support, student_log_probs):
+    bucket_ids = np.searchsorted(_SUPPORT_LOG_EDGES, log_support, side="right")
+    finite = np.isfinite(rewards) & np.isfinite(log_support) & np.isfinite(student_log_probs)
+    metrics = {"invalid_count": int((~finite).sum())}
+    for bucket_id, label in enumerate(_SUPPORT_BUCKETS):
+        selected = finite & (bucket_ids == bucket_id)
+        magnitudes = np.abs(rewards[selected])
+        metrics[f"{label}/count"] = magnitudes.size
+        if magnitudes.size:
+            moments = _reward_moments(magnitudes)
+            student_probability = np.exp(student_log_probs[selected].astype(np.float64))
+            metrics[f"{label}/student_probability_mean"] = float(student_probability.mean())
+            metrics[f"{label}/abs_mean"] = moments["mean"]
+            metrics[f"{label}/abs_p99"] = float(np.quantile(magnitudes, 0.99))
+            if "kurtosis" in moments:
+                metrics[f"{label}/abs_kurtosis"] = moments["kurtosis"]
+            metrics.update({f"{label}/{key}": value for key, value in _extreme_reward_ratios(magnitudes).items()})
+    return metrics
+
+
+def _teacher_dominance(rewards):
+    size = next(iter(rewards.values())).size
+    dominance = np.empty(size, dtype=np.float64)
+    for start in range(0, size, _RISK_CHUNK_SIZE):
+        rows = slice(start, start + _RISK_CHUNK_SIZE)
+        magnitudes = np.abs(np.stack([values[rows] for values in rewards.values()]))
+        dominance[rows] = magnitudes.max(axis=0) / (magnitudes.sum(axis=0, dtype=np.float64) + 1e-8)
+    finite = dominance[np.isfinite(dominance)]
+    metrics = {"count": finite.size, "invalid_count": size - finite.size}
+    if finite.size:
+        p95, p99 = np.quantile(finite, (0.95, 0.99))
+        metrics.update(
+            mean=float(finite.mean()), p95=float(p95), p99=float(p99),
+            gt_0_5_ratio=float((finite > 0.5).mean()), gt_0_8_ratio=float((finite > 0.8).mean()),
+        )
+    return metrics
+
+
+def weak_to_strong_risk_metrics(shifts, combined, teacher_log_probs, rollout, sampled_student_log_probs, aggregation):
+    """Summarize raw rewards separately for scored Top-K and sampled response actions."""
+    mask = rollout.response_mask
+    sampled_shifts = {
+        name: post[..., -1][mask] - pre[..., -1][mask] for name, (post, pre) in teacher_log_probs.items()
+    }
+    scopes = (
+        ("topk", shifts, combined, rollout.student_log_probs, slice(0, -1)),
+        ("sampled", sampled_shifts, weak_to_strong_reward(sampled_shifts, aggregation),
+         sampled_student_log_probs, -1),
+    )
+    metrics = {}
+    for scope, deltas, aggregate, student_log_probs, columns in scopes:
+        prefix = f"weak_to_strong/{scope}"
+        student = student_log_probs[mask].detach().float().cpu().numpy().reshape(-1)
+        rewards = {name: value.numpy().reshape(-1) for name, value in deltas.items()}
+        for name, values in (*rewards.items(), ("ensemble", aggregate.numpy().reshape(-1))):
+            metrics.update({f"{prefix}/tail/{name}/{k}": v for k, v in _reward_tail_risk(values).items()})
+        for name, (post, pre) in teacher_log_probs.items():
+            log_support = torch.maximum(post[..., columns][mask], pre[..., columns][mask]).numpy().reshape(-1)
+            metrics.update({
+                f"{prefix}/off_support/{name}/{k}": v
+                for k, v in _off_support_risk(rewards[name], log_support, student).items()
+            })
+        metrics.update({f"{prefix}/dominance/{k}": v for k, v in _teacher_dominance(rewards).items()})
+    return metrics
+
+
 def implicit_reward_metrics(teacher_rewards, average_reward, *, include_geometry=False):
     """Summarize aligned unweighted log-ratios over valid [state, candidate] coordinates."""
     sources = {name: reward.detach().cpu().numpy() for name, reward in teacher_rewards.items()}
@@ -188,6 +302,128 @@ def implicit_reward_metrics(teacher_rewards, average_reward, *, include_geometry
     return metrics
 
 
+_REWARD_GEOMETRY_CHUNK_SIZE = 4096
+_EIR_GEOMETRY_MIN_NORM = 1e-6
+_EIR_PAIRS = tuple(combinations(map(int, EIR_THREE_TEACHERS), 2))
+_EIR_GEOMETRY_FIELDS = (
+    "centered_cosine", "angle_a_deg", "angle_b_deg", "absolute_angle_difference_deg",
+    "reward_norm_a", "reward_norm_b", "averaged_reward_norm",
+)
+
+
+def three_teacher_eir_reward(shifts, average, *, select):
+    """Compute FP32 pair geometry and return the raw training reward and batch totals."""
+    totals = Counter(state_count=len(average))
+    reward = average.clone() if select else average
+    eps = _EIR_GEOMETRY_MIN_NORM
+    for start in range(0, len(average), _REWARD_GEOMETRY_CHUNK_SIZE):
+        end = start + _REWARD_GEOMETRY_CHUNK_SIZE
+        reward_chunk = reward[start:end]
+        raw = {teacher: scores[start:end].float() for teacher, scores in shifts.items()}
+        centered = {teacher: _center_candidate_scores(scores) for teacher, scores in raw.items()}
+        norms = {teacher: scores.norm(dim=-1) for teacher, scores in centered.items()}
+        unit = {teacher: scores / norms[teacher].clamp_min(eps)[:, None] for teacher, scores in centered.items()}
+        pair_values, pair_valid = [], []
+        for a, b in _EIR_PAIRS:
+            merged = 0.5 * centered[a] + 0.5 * centered[b]
+            merged_norm = merged.norm(dim=-1)
+            merged_unit = merged / merged_norm.clamp_min(eps)[:, None]
+            cosine = (unit[a] * unit[b]).sum(dim=-1).clamp(-1, 1)
+            angle_a = torch.rad2deg((merged_unit * unit[a]).sum(dim=-1).clamp(-1, 1).acos())
+            angle_b = torch.rad2deg((merged_unit * unit[b]).sum(dim=-1).clamp(-1, 1).acos())
+            values = torch.stack((
+                cosine, angle_a, angle_b, (angle_a - angle_b).abs(), norms[a], norms[b], merged_norm,
+            ), dim=-1)
+            valid = (values[:, 4:] > eps).all(dim=-1) & values.isfinite().all(dim=-1)
+            pair_values.append(values)
+            pair_valid.append(valid)
+
+        if select:
+            valid = torch.stack(pair_valid, dim=1)
+            costs = torch.stack([values[:, 3] for values in pair_values], dim=1)
+            # argmin returns the first minimum in the fixed ascending Pair ID order.
+            chosen = costs.masked_fill(~valid, torch.inf).argmin(dim=1)
+            fallback = ~valid.any(dim=1)
+            totals["fallback_count"] += fallback.sum().item()
+
+        for index, ((a, b), values, valid) in enumerate(zip(_EIR_PAIRS, pair_values, pair_valid, strict=True)):
+            prefix = f"pair_{a}{b}"
+            groups = {"all": valid}
+            if select:
+                selected = (chosen == index) & ~fallback
+                groups["selected"] = selected
+                reward_chunk[selected] = 0.5 * raw[a][selected] + 0.5 * raw[b][selected]
+            for scope, mask in groups.items():
+                totals[f"{prefix}/{scope}_count"] += mask.sum().item()
+                sums = values[mask].sum(dim=0, dtype=torch.float64).tolist()
+                for field, value in zip(_EIR_GEOMETRY_FIELDS, sums, strict=True):
+                    totals[f"{prefix}/{scope}_sum_{field}"] += value
+    return reward, totals
+
+
+def summarize_three_teacher_geometry(totals, *, select):
+    """Summarize observations from state-weighted counts and sums."""
+    state_count = totals.get("state_count", 0)
+    summary = {"state_count": state_count, "pairs": {}}
+    if select:
+        fallback = totals.get("fallback_count", 0)
+        summary.update(fallback_count=fallback, fallback_ratio=fallback / state_count if state_count else None)
+    for a, b in _EIR_PAIRS:
+        prefix = f"pair_{a}{b}"
+        valid = totals.get(f"{prefix}/all_count", 0)
+        pair = {
+            "valid_count": valid,
+            "invalid_geometry_ratio": (state_count - valid) / state_count if state_count else None,
+        }
+        for scope in ("all", "selected") if select else ("all",):
+            count = totals.get(f"{prefix}/{scope}_count", 0)
+            if scope == "selected":
+                pair.update(selected_count=count, selection_ratio=count / state_count if state_count else None)
+            sums = {field: totals.get(f"{prefix}/{scope}_sum_{field}", 0.0) for field in _EIR_GEOMETRY_FIELDS}
+            pair[f"{scope}_sums"] = sums
+            pair.update({f"{scope}_mean_{field}": value / count if count else None for field, value in sums.items()})
+        summary["pairs"][f"{a}{b}"] = pair
+    return summary
+
+
+def _center_candidate_scores(scores):
+    return scores - scores.mean(axis=-1, keepdims=True)
+
+
+def _cosine_terms(left, right):
+    return (left * right).sum(axis=-1), np.linalg.norm(left, axis=-1) * np.linalg.norm(right, axis=-1)
+
+
+def state_centered_cosines(left, right):
+    """One signed cosine per valid state, NaN for a zero-norm centered vector."""
+    if left.ndim != 2 or left.shape != right.shape:
+        raise ValueError("Expected aligned Teacher rewards with shape [state, candidate]")
+    x, y = (scores.detach().cpu().numpy() for scores in (left, right))
+    cosines = np.full(x.shape[0], np.nan, dtype=np.float64)
+    for start in range(0, x.shape[0], _REWARD_GEOMETRY_CHUNK_SIZE):
+        rows = slice(start, start + _REWARD_GEOMETRY_CHUNK_SIZE)
+        numerator, denominator = _cosine_terms(
+            _center_candidate_scores(x[rows].astype(np.float64)),
+            _center_candidate_scores(y[rows].astype(np.float64)),
+        )
+        np.divide(numerator, denominator, out=cosines[rows], where=denominator > 0)
+    return cosines
+
+
+def mean_euclidean_distance(left, right):
+    """Mean state-wise L2 distance between the original Top-K implicit rewards."""
+    distance_sum = 0.0
+    for start in range(0, len(left), _REWARD_GEOMETRY_CHUNK_SIZE):
+        rows = slice(start, start + _REWARD_GEOMETRY_CHUNK_SIZE)
+        diff = left[rows].double() - right[rows].double()
+        distance_sum += torch.linalg.vector_norm(diff, dim=-1).sum().item()
+    return distance_sum / len(left)
+
+
+def centered_cosine_below(left, right, threshold):
+    return torch.from_numpy(state_centered_cosines(left, right) < threshold)
+
+
 def _implicit_reward_geometry(sources):
     names = tuple(sources)
     rewards = tuple(sources.values())
@@ -202,9 +438,10 @@ def _implicit_reward_geometry(sources):
         totals[key] += np.divide(numerator[valid], denominator[valid]).sum()
         counts[key] += np.count_nonzero(valid)
 
-    for start in range(0, state_count, 4096):
-        raw = np.stack([reward[start:start + 4096] for reward in rewards]).astype(np.float64)
-        centered = raw - raw.mean(axis=-1, keepdims=True)
+    for start in range(0, state_count, _REWARD_GEOMETRY_CHUNK_SIZE):
+        rows = slice(start, start + _REWARD_GEOMETRY_CHUNK_SIZE)
+        raw = np.stack([reward[rows] for reward in rewards]).astype(np.float64)
+        centered = _center_candidate_scores(raw)
         variance_sum += raw.var(axis=0).sum()
         for i, j in pairs:
             prefix = f"reward_geometry/{names[i]}__{names[j]}"
@@ -215,11 +452,7 @@ def _implicit_reward_geometry(sources):
             counts[key] += np.count_nonzero(both_nonzero)
             for mode, reward in (("raw", raw), ("centered", centered)):
                 x, y = reward[i], reward[j]
-                add_ratios(
-                    f"{prefix}/{mode}_cosine_similarity",
-                    (x * y).sum(axis=-1),
-                    np.linalg.norm(x, axis=-1) * np.linalg.norm(y, axis=-1),
-                )
+                add_ratios(f"{prefix}/{mode}_cosine_similarity", *_cosine_terms(x, y))
                 absolute_total = np.abs(x).sum(axis=-1) + np.abs(y).sum(axis=-1)
                 add_ratios(
                     f"{prefix}/{mode}_cancellation_ratio",

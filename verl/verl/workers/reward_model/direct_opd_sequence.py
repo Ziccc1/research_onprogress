@@ -31,7 +31,7 @@ FAILURE_CODES = {
 INPUT_FIELDS = ("row_ids", "input_ids", "attention_mask", "position_ids", "predictors", "candidate_ids")
 
 
-def sequence_inputs(rollout, max_input_tokens):
+def sequence_inputs(rollout, max_input_tokens, *, include_sampled_action=False):
     if rollout.student_inputs is None:
         raise ValueError("S2D direct IDs require Student forward inputs")
     raw_ids, attention, positions = rollout.student_inputs
@@ -75,6 +75,8 @@ def sequence_inputs(rollout, max_input_tokens):
     if (pos < 0).any():
         raise ValueError("Invalid Student position IDs")
     predictors = (prompt_lengths[:, None] - 1 + torch.arange(mask.shape[1])).masked_fill(~mask, -1)
+    if include_sampled_action:
+        candidates = torch.cat((candidates, rollout.responses.unsqueeze(-1)), dim=-1)
     return dict(zip(INPUT_FIELDS, (
         torch.arange(len(mask)), ids, torch.arange(width) < lengths[:, None], pos, predictors, candidates,
     ), strict=True))
@@ -202,7 +204,8 @@ def score_teacher_route(
     ranks = group.world_size
     if ranks < 1 or count % ranks:
         raise SequenceScoringError(pair, side, "TEACHER_SHARD_LAYOUT", "Batch must divide evenly across ranks")
-    scores = torch.full_like(rollout.student_log_probs, float("nan"), dtype=torch.float32)
+    candidates = inputs["candidate_ids"]
+    scores = torch.full_like(candidates, float("nan"), dtype=torch.float32)
     failures = torch.full_like(scores, MISSING, dtype=torch.uint8)
     report[pair, side] = (scores, failures)
     settings = (revision, config["teacher_forward_token_budget"], config["teacher_logit_chunk_size"])
@@ -237,7 +240,10 @@ def score_teacher_route(
             bounds = (int(rows[0]), int(rows[-1]) + 1)
             try:
                 reply = transport.get(ref, timeout=max(0, deadline - monotonic()))
-                _accept_reply(reply, rank, revision, expected[rank], rollout.response_mask[rows])
+                _accept_reply(
+                    reply, rank, revision, expected[rank], rollout.response_mask[rows],
+                    candidate_count=candidates.shape[-1],
+                )
             except Exception as exc:
                 code = "TEACHER_RPC_TIMEOUT" if monotonic() >= deadline else "TEACHER_RPC_FAILED"
                 raise SequenceScoringError(pair, side, code, str(exc), rank=rank, rows=bounds) from exc
@@ -248,7 +254,9 @@ def score_teacher_route(
                 for key, value in (reply.memory or {}).items():
                     perf[key] = max(perf.get(key, 0.0), value)
             scores[rows], failures[rows] = reply.scores, reply.failures
-        invalid = (failures[start:end] != OK) & rollout.response_mask[start:end].unsqueeze(-1)
+        # The optional sampled-action column is diagnostic. Out-of-vocabulary
+        # samples remain NaN for coverage accounting and never feed the loss.
+        invalid = (failures[start:end, :, :TOP_K] != OK) & rollout.response_mask[start:end].unsqueeze(-1)
         if invalid.any():
             row, t, j = invalid.nonzero()[0].tolist()
             b = start + row
@@ -260,12 +268,12 @@ def score_teacher_route(
     return worker_role(pair, side), _hash_json((revision, digest))
 
 
-def _accept_reply(reply, rank, revision, digest, mask):
+def _accept_reply(reply, rank, revision, digest, mask, *, candidate_count=TOP_K):
     if not isinstance(reply, SequenceReply) or (
         reply.rank, reply.revision, reply.input_digest
     ) != (rank, revision, digest):
         raise ValueError("Wrong rank, revision or ordered input digest")
-    shape = (*mask.shape, TOP_K)
+    shape = (*mask.shape, candidate_count)
     if (reply.scores.shape != shape or reply.failures.shape != shape
             or reply.scores.dtype != torch.float32 or reply.failures.dtype != torch.uint8):
         raise ValueError("Wrong candidate score shape or dtype")

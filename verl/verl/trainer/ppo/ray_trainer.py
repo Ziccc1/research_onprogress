@@ -797,6 +797,8 @@ class RayPPOTrainer:
                 self.direct_opd_arm_config = default_training_config(
                     default_model_root, arm=arm, student_path=student_path,
                     dataset=datasets[0], prompts=prompts, responses=rollout.n,
+                    teacher_selection_interval=self.config.get("teacher_selection_interval", 20),
+                    soft_pair_tau=self.config.get("soft_pair_tau", 0.2),
                 )
                 configure_teacher_runtime(
                     self.direct_opd_arm_config, self.config,
@@ -2036,6 +2038,12 @@ class RayPPOTrainer:
                             rewards = self.direct_opd_training.score(
                                 batch, self.direct_opd_teacher_adapters, self.direct_opd_teacher_groups, self.global_steps,
                             )
+                        risk = self.direct_opd_training.reward_risk_diagnostics
+                        if self.global_steps == 1 and risk:
+                            # The first on-policy batch was scored before the first Actor update.
+                            logger.log(data=risk, step=0)
+                        else:
+                            metrics.update(risk)
                         with marked_timer("direct_opd_attach_rewards", timing_raw):
                             for key, value in rewards.items():
                                 batch.batch[key] = value.to(batch.batch["student_top_k_log_probs"].device)
@@ -3387,10 +3395,15 @@ class RayPPOTrainer:
                                     "adaptive_kl_loss_reward_key", "delta_opd/weighted_reward_mean"
                                 )
                                 if reward_key in metrics:
+                                    controller_reward = metrics[reward_key]
+                                    if self.direct_opd_training is not None:
+                                        controller_reward = self.direct_opd_training.diagnostics.get(
+                                            "dynamic_eir/unmasked_weighted_reward_mean", controller_reward,
+                                        )
                                     old_kl_coef = float(actor_config.kl_loss_coef)
                                     new_kl_coef = update_kl_loss_coef_from_reward(
                                         current_coef=old_kl_coef,
-                                        reward_mean=float(metrics[reward_key]),
+                                        reward_mean=float(controller_reward),
                                         eps=float(actor_config.get("adaptive_kl_loss_eps", 0.02)),
                                         min_coef=float(actor_config.get("adaptive_kl_loss_min_coef", 0.5)),
                                         max_coef=float(actor_config.get("adaptive_kl_loss_max_coef", 2.5)),
@@ -3398,7 +3411,7 @@ class RayPPOTrainer:
                                     step_kl_coef = new_kl_coef
                                     if self.direct_opd_training is None:
                                         actor_config.kl_loss_coef = new_kl_coef
-                                    metrics["actor/adaptive_kl_loss_reward"] = float(metrics[reward_key])
+                                    metrics["actor/adaptive_kl_loss_reward"] = float(controller_reward)
                                     metrics["actor/adaptive_kl_coef_before"] = old_kl_coef
                                     metrics["actor/adaptive_kl_coef_after"] = new_kl_coef
                                 else:

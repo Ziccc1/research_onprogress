@@ -38,7 +38,7 @@ def test_digest_matches_byte_serialization():
     assert update.dense_payload_digest(tensors, tensors.keys()) == digest.hexdigest()
 
 
-@pytest.mark.parametrize("arm, expected_routes", [("E3", 4), ("E5", 6)])
+@pytest.mark.parametrize("arm, expected_routes", [("E3", 4), ("E5", 6), ("W2S_AVG_3", 5), ("W2S_SUM_3", 5)])
 def test_routes_reuse_the_same_objects_and_preserve_exact_update(monkeypatch, tmp_path, arm, expected_routes):
     batch = student_think_batch()
     batch.batch["old_log_probs"] = torch.zeros_like(batch.batch["responses"], dtype=torch.float32)
@@ -108,6 +108,11 @@ def test_routes_reuse_the_same_objects_and_preserve_exact_update(monkeypatch, tm
         runtime.stop_workers = lambda: None
         calls.clear()
         result = runtime.score(batch, registered, groups, step=1)
+        if arm.startswith("W2S_"):
+            assert runtime.reward_risk_diagnostics
+            assert result["rm_scores"].shape[-1] == 16
+            for obj in objects.values():
+                assert obj["candidate_ids"].shape[-1] == 17
         assert len(calls) == expected_routes
         return result, runtime.preparation
 
