@@ -169,7 +169,21 @@ python -m verl.workers.reward_model.direct_opd_metric_report checkpoints-from-mo
 
 FP32 oracle 与 GPU 批形变化按容差比较。CPU 用例中，极端 BF16 全词表归一化与 FP64 的差为 0.00629，新的 FP32 归一化在 2e‑6 内。固定候选的合成 OPD 目标与旧 BF16 路径相比，log-prob、advantage 和梯度最大绝对差分别为 0.0421、1.67e‑4 和 0.00202，最小梯度余弦为 0.9633。切换精度或分块投影需要单独记录实验配置。路由复用的 CPU 对照保留逐张量和更新回执的 bitwise 一致性。
 
-### 独立 32K 验证
+### 只有一台八卡 worker 时：保留内联验证
+
+正式训练默认不设置 `OPD_OFFLINE_VALIDATION`（即 False）。保留相同的 32K 上限、每题 32 抽、原 test/save 频率；需要论文 heldout 时按原规则冻结最佳 checkpoint。不要在这台卡上再起一个 evaluator。下面的离线模式是选项，不是默认提速；在同一节点顺序补评时，转换、加载、重复生成都要算入总墙钟。
+
+CPU 复算已归档、已打分的正式 JSONL（不重新生成、不运行判题器）：
+
+~~~bash
+python scripts/replay_opd_evaluation.py /archive/0.jsonl --split heldout \
+  --manifest /archive/evaluation.json --manifest-sha256 "$REGISTERED_MANIFEST_SHA" \
+  --rows-sha256 "$TRUSTED_ARCHIVED_ROWS_SHA"
+~~~
+
+两个 SHA 必须来自可信登记/归档收据；不要用当前待检文件临时自算的哈希替代预先封存的摘要。入口核验完整注册题集、每题 32 个唯一请求及其 seed、split、原始行 SHA，按既有二元 `acc` 等权重算逐科 avg/pass@32。它不会自动认定两个不同 checkpoint 或不同解码配置等价；换权重、模板、解码设置、清单就不能代替新生成，换 verifier 则应对原文重新判题。
+
+### 可选：独立 32K 验证
 
 `OPD_OFFLINE_VALIDATION=True` 关闭训练中的同步验证和验证数据加载，并将训练 vLLM 默认上下文设为 prompt 加训练响应长度。KV 预留仍受 `GPU_MEMORY_UTILIZATION` 单独控制，常驻 A/B 在两侧使用相同的利用率预算。用 `SAVE_FREQ` 保留验证所需的步，例如每 20 步。测试可在训练结束后运行，也可在另一独立资源分配上同时运行。评测端沿用登记验证清单、每题 32 个请求 seed、32K 响应上限及 Mean@32。历史内联训练监控与登记评测的逐请求 seed 和汇总口径需分别记录。
 
@@ -198,4 +212,6 @@ python scripts/benchmark_direct_opd.py --arm E3 --tokens 4096 --variant projecti
 python scripts/benchmark_direct_opd.py --arm E3 --tokens 8192 --variant all --order ba
 ~~~
 
-`--dry-run` 输出两侧参数。可用 `--variant teacher`、`teacher-bf16`、`transport` 或 `resident` 拆分变量。用 `--variant offline` 对照一次末步内联验证的训练墙钟，同时在独立评测节点记录评测耗时。如果一侧 OOM，脚本会保留退出码与已完成的步，继续运行另一侧。结果表默认跳过第 1 步，报告子阶段中位数、每卡端到端 token/s、vLLM length 截断率、分阶段 allocator 最大值以及全进程 500ms NVML 采样峰值。NVML 峰值包含模型初始化、checkpoint 和 vLLM 独立分配器的显存。当前分支完成 CPU 和入口演练，H200 吞吐、峰值显存与 8K 稳定运行待实测。
+`--dry-run` 输出两侧参数。默认 `--variant shared-inline` 按相同 32K/32 抽、同等 save/test 计划依次跑完整两侧；只改变 Teacher 的 forward token budget 和每 rank 的 RPC 序列数，不能区分两项的各自贡献。用 `job_wall_s` 比较，不把训练中提前移走的验证当作收益。6 步为入口冒烟，不代表 300 步；正式比较可显式传 `--steps 300` 并核对双方均交付完整 15 个点、相同请求数与质量。
+
+可用 `--variant teacher`、`teacher-bf16`、`transport` 或 `resident` 拆分变量。用 `--variant offline` 对照一次末步内联验证的训练墙钟，同时在独立评测节点记录评测耗时。如果一侧 OOM，脚本会保留退出码与已完成的步，继续运行另一侧。结果表默认跳过第 1 步，报告子阶段中位数、每卡端到端 token/s、vLLM length 截断率、分阶段 allocator 最大值以及全进程 500ms NVML 采样峰值。NVML 峰值包含模型初始化、checkpoint 和 vLLM 独立分配器的显存。当前分支完成 CPU 和入口演练，H200 吞吐、峰值显存与 8K 稳定运行待实测。

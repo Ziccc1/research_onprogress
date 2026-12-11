@@ -3560,6 +3560,11 @@ class RayPPOTrainer:
                         key: float(value) for key, value in metrics.items()
                         if key.startswith(("timing_s/", "memory/", "perf/wall_", "perf/total_num_tokens", "response_length/"))
                     }
+                    # A timed validation call alone does not prove that avg@32 was produced.
+                    if "testing" in timing_raw:
+                        perf["validation/has_avg32"] = any(
+                            key.startswith("val/") and key.endswith("/avg@32") for key in metrics
+                        )
                     print("OPD_PERF " + json.dumps({"step": self.global_steps, **perf}, sort_keys=True))
                 logger.log(data=metrics, step=self.global_steps)
 

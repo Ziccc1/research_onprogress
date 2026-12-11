@@ -38,6 +38,7 @@ TRANSPORT = {
 }
 PROJECTION = {"OPD_HEAD_CHUNK_ROWS": "256", "OPD_LONG_CONTEXT": "True"}
 VARIANTS = (
+    "shared-inline",
     "all",
     "teacher",
     "teacher-bf16",
@@ -76,7 +77,22 @@ def cases(args):
         "LOGGER": "['console']",
         "IS_PLOT": "False",
     }
+    if args.variant == "shared-inline":
+        # Match all scheduled validation and checkpoint work on the same eight GPUs.
+        baseline.update(
+            TEST_FREQ=str(min(20, args.steps)),
+            SAVE_FREQ=str(min(20, args.steps)),
+            VAL_AT_END="True",
+            VAL_N="32",
+            OPD_OFFLINE_VALIDATION="False",
+            OPD_TEACHER_RPC_SEQUENCES_PER_RANK="8",
+        )
     candidate = baseline.copy()
+    if args.variant == "shared-inline":
+        candidate.update(
+            OPD_TEACHER_RPC_SEQUENCES_PER_RANK="64",
+            OPD_TEACHER_FORWARD_TOKEN_BUDGET=str(max(32768, context)),
+        )
     if args.variant in {"all", "teacher", "teacher-bf16"}:
         candidate.update(TEACHER)
         if args.tokens < 8192:
@@ -103,13 +119,19 @@ def cases(args):
 def summarize(log_path, gpu_path, warmup):
     with log_path.open() as stream:
         steps = {}
+        validation_steps = set()
         for line in stream:
             if "OPD_PERF " in line:
                 data = json.loads(line.split("OPD_PERF ", 1)[1])
+                if (
+                    data.pop("validation/has_avg32", False)
+                    and data.get("timing_s/testing", 0) > 0
+                ):
+                    validation_steps.add(data["step"])
                 if data["step"] > warmup:
                     steps[data["step"]] = data
     rows = list(steps.values())
-    result = {"steps": sorted(steps)}
+    result = {"steps": sorted(steps), "validation_steps": sorted(validation_steps)}
     for key in sorted({k for row in rows for k in row} - {"step"}):
         values = [row[key] for row in rows if key in row]
         result[key] = (
@@ -178,7 +200,10 @@ def run_case(arm, output, settings, warmup):
 
 def print_table(results):
     print("| Metric | Before | After |\n|---|---:|---:|")
-    keys = {key for result in results.values() for key in result} - {"steps"}
+    keys = {key for result in results.values() for key in result} - {
+        "steps",
+        "validation_steps",
+    }
     for key in sorted(keys):
         values = [results[side].get(key) for side in ("before", "after")]
         cells = [f"{value:.4g}" if value is not None else "—" for value in values]
@@ -204,7 +229,7 @@ def main():
     )
     parser.add_argument("--steps", type=int, default=6)
     parser.add_argument("--warmup", type=int, default=1)
-    parser.add_argument("--variant", choices=VARIANTS, default="all")
+    parser.add_argument("--variant", choices=VARIANTS, default="shared-inline")
     parser.add_argument("--rollout-util", type=float, default=0.35)
     parser.add_argument("--order", choices=("ab", "ba"), default="ab")
     parser.add_argument("--output", type=Path)
@@ -251,6 +276,15 @@ def main():
         )
     print_table(results)
     expected = list(range(args.warmup + 1, args.steps + 1))
+    if args.variant == "shared-inline":
+        frequency = int(settings["before"]["TEST_FREQ"])
+        scheduled = sorted({*range(frequency, args.steps + 1, frequency), args.steps})
+        if any(r.get("validation_steps") != scheduled for r in results.values()):
+            print(
+                f"Missing or unexpected inline avg@32; expected steps: {scheduled}",
+                file=sys.stderr,
+            )
+            return 1
     return int(
         any(
             result["status"] or result["steps"] != expected

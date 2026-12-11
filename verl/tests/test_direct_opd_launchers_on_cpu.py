@@ -41,6 +41,8 @@ def test_benchmark_launches_matched_isolated_configurations(tokens, tmp_path):
         [
             sys.executable,
             str(REPO / "scripts/benchmark_direct_opd.py"),
+            "--variant",
+            "all",
             "--tokens",
             str(tokens),
             "--dry-run",
@@ -137,6 +139,7 @@ def test_benchmark_uses_median_timing_max_peaks_and_skips_warmup(tmp_path):
     gpu.write_text("ts,0,1024\nts,1,2048\nts,1,N/A\n")
     assert benchmark.summarize(log, gpu, warmup=1) == {
         "steps": [2, 3],
+        "validation_steps": [],
         "timing_s/gen": 25,
         "memory/peak": 6,
         "memory/nvml_peak_used_gib": 2,
