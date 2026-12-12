@@ -2048,3 +2048,97 @@ def test_reward_tail_risk_uses_signed_population_moments_and_strict_thresholds()
     assert stats["abs_gt_3_ratio"] == 3 / 6
     assert stats["abs_gt_5_ratio"] == 2 / 6
     assert stats["abs_gt_10_ratio"] == 1 / 6
+
+
+def test_rq1_controls_keep_student_coordinates_and_shuffle_deepmath_by_rank(tmp_path, monkeypatch):
+    batch = student_think_batch()
+    mask = batch.batch["response_mask"].clone()
+    candidate_ids = batch.batch["student_top_k_ids"].clone()
+    rank = torch.stack((torch.arange(16), torch.arange(16).roll(5), torch.arange(16).flip(0)))
+    batch.batch["student_top_k_log_probs"] = batch.batch["student_top_k_log_probs"].clone()
+    batch.batch["student_top_k_log_probs"][mask] = -1.0 - rank.float() / 4
+    batch.batch["old_log_probs"] = torch.zeros_like(mask, dtype=torch.float32)
+    batch.batch["entropys"] = torch.tensor([[1., 2.], [3., float("nan")]])
+    original_log_probs = batch.batch["student_top_k_log_probs"].clone()
+    rollout = training.frozen_from_batch(batch, direct_ids=True)
+    questa = torch.arange(48, dtype=torch.float32).reshape(3, 16) / 4
+    offsets = torch.tensor([10., 20., 30.])
+    deepmath = offsets[:, None] + rank
+    shifts = {2: questa, 4: deepmath}
+    calls = []
+
+    def score_route(inputs, rollout, _group, *, pair, side, report, **kwargs):
+        calls.append((pair, side))
+        assert torch.equal(inputs["candidate_ids"], candidate_ids)
+        scores = torch.zeros_like(inputs["candidate_ids"], dtype=torch.float32)
+        scores[rollout.response_mask] = -100.
+        if side == "post":
+            scores[rollout.response_mask] += shifts[pair]
+        report[pair, side] = (scores, torch.zeros_like(scores, dtype=torch.uint8))
+        return scores, f"{pair}_{side}"
+
+    monkeypatch.setattr(training, "score_teacher_route", score_route)
+    for arm in ("E2", "QUESTA_HALF_REWARD", "QUESTA_DEEPMATH", "QUESTA_DEEPMATH_SHUFFLED"):
+        config = configuration.default_training_config(
+            "models", arm=arm, student_path="student", dataset="train", prompts=2, responses=1,
+        )
+        trainer = SimpleNamespace(
+            actor_rollout_wg=SimpleNamespace(world_size=1),
+            config=SimpleNamespace(
+                direct_opd_training_arm=arm, trainer=SimpleNamespace(default_local_dir=str(tmp_path / arm)),
+            ),
+        )
+        resources = dict.fromkeys(map(int, config["pairs"]))
+        routes = set(configuration.teacher_score_routes(config).values())
+        groups = dict.fromkeys(configuration.worker_role(*route) for route in routes)
+        run = training.DenseTraining(trainer, config, config)
+        step_10_reward = None
+        for step in (10, 11, 10):
+            calls.clear()
+            result = run.score(batch, resources, groups, step)
+            assert set(calls) == routes and len(calls) == (2 if len(resources) == 1 else 4)
+            if arm == "E2":
+                expected = questa
+            elif arm == "QUESTA_HALF_REWARD":
+                expected = 0.5 * questa
+            elif arm == "QUESTA_DEEPMATH":
+                expected = 0.5 * questa + 0.5 * deepmath
+            else:
+                shuffled = 2 * result["delta_log_ratio"][mask] - questa
+                donor_offsets = (shuffled - rank)[:, 0]
+                assert not (donor_offsets == offsets).any()
+                torch.testing.assert_close(donor_offsets.sort().values, offsets)
+                torch.testing.assert_close(shuffled, donor_offsets[:, None] + rank)
+                if step == 10:
+                    if step_10_reward is not None:
+                        torch.testing.assert_close(shuffled, step_10_reward)
+                    step_10_reward = shuffled
+                expected = 0.5 * questa + 0.5 * (donor_offsets[:, None] + rank)
+            torch.testing.assert_close(result["delta_log_ratio"][mask], expected)
+            weighted = expected * rollout.student_q[mask]
+            torch.testing.assert_close(result["rm_scores"][mask], weighted)
+            assert not result["rm_scores"][~mask].any()
+            assert update.DIRECT_OPD_LOSS_MASK not in result
+            if step == 10:
+                stats = run.diagnostics
+                assert stats["rq1/reward/mean"] == pytest.approx(expected.mean().item())
+                assert stats["rq1/reward/std"] == pytest.approx(expected.std(unbiased=False).item())
+                centered = expected - expected.mean(dim=-1, keepdim=True)
+                assert stats["rq1/reward/centered_l2_norm_mean"] == pytest.approx(centered.norm(dim=-1).mean().item())
+                assert stats["rq1/reward/student_weighted_mean"] == pytest.approx(weighted.sum(dim=-1).mean().item())
+                for percentile, suffix in ((0.90, "90"), (0.99, "99"), (0.999, "99_9")):
+                    key = "rq1/reward/abs_p" + suffix
+                    assert stats[key] == pytest.approx(np.quantile(expected.abs().numpy(), percentile))
+                assert stats["rq1/student/entropy_nats"] == 2.0
+            else:
+                assert not any(key.startswith("rq1/") for key in run.diagnostics)
+        assert torch.equal(batch.batch["student_top_k_ids"], candidate_ids)
+        assert torch.equal(batch.batch["student_top_k_log_probs"], original_log_probs)
+        assert torch.equal(batch.batch["response_mask"], mask)
+
+
+def test_rq1_shuffle_with_one_valid_state_preserves_reward():
+    rewards = torch.tensor([[4., -1., 3.]])
+    log_probs = torch.tensor([[-4., -1., -3.]])
+    result = training.shuffle_rewards_by_student_rank(rewards, log_probs, np.random.default_rng(42))
+    torch.testing.assert_close(result, rewards)

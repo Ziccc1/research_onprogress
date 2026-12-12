@@ -33,6 +33,7 @@ from .direct_opd_metrics import (
     centered_cosine_below,
     implicit_reward_metrics,
     mean_euclidean_distance,
+    rq1_reward_metrics,
     stable_prompt_key,
     state_centered_cosines,
     summarize_three_teacher_geometry,
@@ -331,10 +332,36 @@ def soft_tokenwise_pair_reward(shifts, tau, metrics):
     return combined
 
 
+def shuffle_rewards_by_student_rank(rewards, student_log_probs, rng):
+    """Move complete reward rows between states, aligning slots by Student rank."""
+    # A random cycle uses every donor once and avoids self-matches for batches with multiple states.
+    order = torch.from_numpy(rng.permutation(len(rewards)))
+    donors = torch.empty_like(order)
+    donors[order] = order.roll(1)
+    shuffled = torch.empty_like(rewards)
+    for start in range(0, len(rewards), 4096):
+        rows = slice(start, start + 4096)
+        source = donors[rows]
+        donor_ranks = student_log_probs[source].argsort(dim=-1, descending=True, stable=True)
+        recipient_ranks = student_log_probs[rows].argsort(dim=-1, descending=True, stable=True)
+        shuffled[rows].scatter_(1, recipient_ranks, rewards[source].gather(1, donor_ranks))
+    return shuffled
+
+
 class DenseTraining:
     def __init__(self, trainer, config, static_config, *, admission=None):
         self.trainer = trainer
         self.config = {**config, "training_seed": admission["training_seed"]} if admission else config
+        self.rq1_reward_control = config.get("rq1_reward_control")
+        if self.rq1_reward_control is not None and (
+            self.rq1_reward_control not in {"half", "shuffled"} or config["contract"] != S2D_DIRECT_IDS
+            or set(config["pairs"]) != ({"2"} if self.rq1_reward_control == "half" else {"2", "4"})
+        ):
+            raise ValueError("RQ1 controls require Direct-ID QuestA, plus DeepMath for the shuffled control")
+        arm = getattr(trainer.config, "direct_opd_training_arm", None)
+        self.rq1_diagnostics = config.get("contract") == S2D_DIRECT_IDS and (
+            self.rq1_reward_control is not None or arm in {"E2", "QUESTA_DEEPMATH"}
+        )
         self.weak_to_strong_aggregation = config.get("weak_to_strong_aggregation")
         if self.weak_to_strong_aggregation is not None and (
             self.weak_to_strong_aggregation not in {"average", "sum"} or config["contract"] != S2D_DIRECT_IDS
@@ -423,7 +450,16 @@ class DenseTraining:
                     rollout, teacher_groups, sequence_report, rpc_seconds, scored_pairs,
                     include_sampled_action=collect_risk,
                 )
-                if self.weak_to_strong_aggregation is not None:
+                if self.rq1_reward_control == "half":
+                    combined = 0.5 * pair_shifts[2]
+                elif self.rq1_reward_control == "shuffled":
+                    seed = self.config.get("training_seed", 42) % (2**32)
+                    rng = np.random.default_rng([seed, step])
+                    shuffled = shuffle_rewards_by_student_rank(
+                        pair_shifts[4], rollout.student_log_probs[rollout.response_mask], rng,
+                    )
+                    combined = 0.5 * pair_shifts[2] + 0.5 * shuffled
+                elif self.weak_to_strong_aggregation is not None:
                     combined = weak_to_strong_reward(pair_shifts, self.weak_to_strong_aggregation)
                     if collect_risk:
                         names = {
@@ -535,6 +571,12 @@ class DenseTraining:
                 for pair, name in names.items()
             }
             self.diagnostics.update(implicit_reward_metrics(sources, average, include_geometry=step % 10 == 0))
+            if self.rq1_diagnostics and step % 10 == 0:
+                valid = rollout.response_mask
+                self.diagnostics.update(rq1_reward_metrics(average, tensors["rm_scores"][valid]))
+                entropy = batch.batch.get("entropys")
+                if entropy is not None:
+                    self.diagnostics["rq1/student/entropy_nats"] = entropy.detach().float().cpu()[valid].mean().item()
         except (ValueError, RuntimeError, ArithmeticError, TypeError) as exc:
             warnings.warn(f"Could not summarize Direct-OPD implicit rewards at step {step}: {exc}", stacklevel=2)
         return tensors

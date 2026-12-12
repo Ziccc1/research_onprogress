@@ -19,6 +19,7 @@
 
 | 实验系列 | 训练臂（`ARM`） | 说明 |
 |---|---|---|
+| **RQ1 机理对照** | `QUESTA_HALF_REWARD`, `QUESTA_DEEPMATH_SHUFFLED` | Half 将 QuestA 的隐式奖励减半。Shuffled 按 Student 候选排名对齐后，在 batch 内置换 DeepMath 的完整奖励向量，再与 QuestA 等权融合。 |
 | **Weak-to-Strong OPD** | `W2S_AVG_3`, `W2S_SUM_3` | Qwen3-4B Student，JustRL、QuestA、DeepMath 每步评分并复用 Reference。分别对三份原始隐式奖励取均值或求和。 |
 | **三 Teacher EIR** | `EIR_AVG_3`, `EIR_ANGLE` | JustRL、QuestA、DeepMath 每步评分。Avg-3 等权平均三份原始奖励。Angle 逐位置选择融合向量与两位教师的绝对夹角差最小的 Pair，再平均两份原始奖励。 |
 | **Dynamic EIR** | `DYNAMIC_EIR`, `DYNAMIC_EIR_MASK` | 同时挂载 4 个 Teacher，常规步仅激活 2 个；按 `TEACHER_SELECTION_INTERVAL`（默认 20）在当前训练批上探测 6 组 Pair 的 state-wise centered cosine，选择均值绝对值最小（最接近正交）的组合于下一步切换。`MASK` 版额外将激活组合中 `cos < -0.2` 位置的隐式奖励置零（保持原 loss 分母与 KL/熵项不变）。 |
@@ -58,6 +59,17 @@ bash scripts/Multi-Direct-OPD.sh JUSTRL_DEEPSCALER
 Angle 在 Student Top-16 上逐位置计算 FP32 几何量，余弦截断到 `[-1, 1]` 后求夹角，记录单位为度。任一教师的中心化奖励范数或中心化融合向量的范数不超过 `1e-6` 时，该 Pair 在该位置无效。并列时取最小 Pair ID，三组全无效时使用三教师原始奖励均值。
 
 SwanLab 在 `eir_3/pair_{12,14,24}/` 下每 10 步记录当窗口的整体均值、有效计数和无效率。Angle 还记录选中位置的均值、选中数和选中比例，以及 `eir_3/fallback_ratio`。选中、无效及回退比例以全部有效回复位置为分母。整体均值以该 Pair 几何有效的位置为分母，选中均值以该 Pair 的选中位置为分母。每个 checkpoint 内的 `eir_pair_summary.json` 保存到该步为止的累计计数、总和和均值，续跑时累计接续。
+
+### RQ1 机理对照
+
+```bash
+bash scripts/Multi-Direct-OPD.sh QUESTA_HALF_REWARD
+bash scripts/Multi-Direct-OPD.sh QUESTA_DEEPMATH_SHUFFLED
+```
+
+同口径基线使用 `E2`（QuestA）和 `QUESTA_DEEPMATH`（等权融合）。四组通过 `Multi-Direct-OPD.sh` 启动，默认 Qwen3-1.7B、Adaptive KL、300 步训练、每 20 步验证。Half 仅评分 QuestA 和 Nemotron reference。Shuffled 每步按训练 seed 和全局步数生成随机循环置换，在整个 batch 的有效 token state 间交换完整 DeepMath 奖励向量，再按各 state 的 Student Top-16 排名对齐。每个 donor 恰好使用一次。仅有一个有效 state 时使用原向量。
+
+四组每 10 步在 `rq1/reward/` 记录实际训练奖励的均值、总体标准差、绝对值 P90/P99/P99.9、逐 state 的 Centered L2 Norm 均值，以及逐 state 的 Student 加权奖励均值（候选维求和后跨 state 平均）。同频率记录 `rq1/student/entropy_nats`。已有监控包括 `student/gradient_norm_pre_clip`、`student/kl_to_initial_estimate_nats`、`actor/adaptive_kl_coef_after`、`student/response_length_mean_tokens` 和 `val/aime24_aime25/avg@32`。
 
 ### Weak-to-Strong 奖励诊断
 

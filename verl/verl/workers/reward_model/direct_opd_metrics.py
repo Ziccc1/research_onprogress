@@ -311,6 +311,25 @@ _EIR_GEOMETRY_FIELDS = (
 )
 
 
+def rq1_reward_metrics(rewards, weighted_rewards):
+    """Summarize the reward actually sent into the Direct-OPD objective."""
+    raw = rewards.detach().cpu().numpy()
+    centered_norm_sum = 0.0
+    for start in range(0, len(raw), _REWARD_GEOMETRY_CHUNK_SIZE):
+        rows = raw[start:start + _REWARD_GEOMETRY_CHUNK_SIZE].astype(np.float64)
+        centered_norm_sum += np.linalg.norm(_center_candidate_scores(rows), axis=-1).sum().item()
+    p90, p99, p999 = np.quantile(np.abs(raw), (0.90, 0.99, 0.999))
+    return {
+        "rq1/reward/mean": float(raw.mean(dtype=np.float64)),
+        "rq1/reward/std": float(raw.std(dtype=np.float64)),
+        "rq1/reward/centered_l2_norm_mean": centered_norm_sum / len(raw),
+        "rq1/reward/abs_p90": float(p90),
+        "rq1/reward/abs_p99": float(p99),
+        "rq1/reward/abs_p99_9": float(p999),
+        "rq1/reward/student_weighted_mean": weighted_rewards.sum(dim=-1).mean().item(),
+    }
+
+
 def three_teacher_eir_reward(shifts, average, *, select):
     """Compute FP32 pair geometry and return the raw training reward and batch totals."""
     totals = Counter(state_count=len(average))

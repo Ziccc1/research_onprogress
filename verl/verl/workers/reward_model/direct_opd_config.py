@@ -25,6 +25,7 @@ CENTERED_COSINE_THRESHOLDS = {"E3_CENTERED_COSINE_NEG02": -0.2, "E3_CENTERED_COS
 EIR_THREE_TEACHERS = ("1", "2", "4")
 EIR_THREE_TEACHER_MODES = {"EIR_AVG_3": "average", "EIR_ANGLE": "angle"}
 WEAK_TO_STRONG_AGGREGATIONS = {"W2S_AVG_3": "average", "W2S_SUM_3": "sum"}
+RQ1_REWARD_CONTROLS = {"QUESTA_HALF_REWARD": "half", "QUESTA_DEEPMATH_SHUFFLED": "shuffled"}
 DEFAULT_TRAINING_PAIRS = TRAINING_PAIRS | {
     "E4": ("1", "2", "3"),
     "E5": ("1", "2", "3", "4"),
@@ -38,6 +39,8 @@ DEFAULT_TRAINING_PAIRS = TRAINING_PAIRS | {
     "JUSTRL_DEEPMATH": ("1", "4"),
     "QUESTA_DEEPSCALER": ("2", "3"),
     "QUESTA_DEEPMATH": ("2", "4"),
+    "QUESTA_HALF_REWARD": TRAINING_PAIRS["E2"],
+    "QUESTA_DEEPMATH_SHUFFLED": ("2", "4"),
     "DEEPSCALER_DEEPMATH": ("3", "4"),
 } | dict.fromkeys(CENTERED_COSINE_THRESHOLDS, TRAINING_PAIRS["E3"]) | dict.fromkeys(
     EIR_THREE_TEACHER_MODES | WEAK_TO_STRONG_AGGREGATIONS, EIR_THREE_TEACHERS,
@@ -131,6 +134,8 @@ def default_training_config(
         config["eir_three_teacher_mode"] = EIR_THREE_TEACHER_MODES[arm]
     if arm in WEAK_TO_STRONG_AGGREGATIONS:
         config["weak_to_strong_aggregation"] = WEAK_TO_STRONG_AGGREGATIONS[arm]
+    if arm in RQ1_REWARD_CONTROLS:
+        config["rq1_reward_control"] = RQ1_REWARD_CONTROLS[arm]
     return config
 
 
