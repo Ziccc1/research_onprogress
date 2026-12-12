@@ -26,6 +26,10 @@ EIR_THREE_TEACHERS = ("1", "2", "4")
 EIR_THREE_TEACHER_MODES = {"EIR_AVG_3": "average", "EIR_ANGLE": "angle"}
 WEAK_TO_STRONG_AGGREGATIONS = {"W2S_AVG_3": "average", "W2S_SUM_3": "sum"}
 RQ1_REWARD_CONTROLS = {"QUESTA_HALF_REWARD": "half", "QUESTA_DEEPMATH_SHUFFLED": "shuffled"}
+QUESTA_DEEPMATH_PROJECTIONS = {
+    "QUESTA_DEEPMATH_PARALLEL": "parallel",
+    "QUESTA_DEEPMATH_ORTHOGONAL": "orthogonal",
+}
 DEFAULT_TRAINING_PAIRS = TRAINING_PAIRS | {
     "E4": ("1", "2", "3"),
     "E5": ("1", "2", "3", "4"),
@@ -44,7 +48,7 @@ DEFAULT_TRAINING_PAIRS = TRAINING_PAIRS | {
     "DEEPSCALER_DEEPMATH": ("3", "4"),
 } | dict.fromkeys(CENTERED_COSINE_THRESHOLDS, TRAINING_PAIRS["E3"]) | dict.fromkeys(
     EIR_THREE_TEACHER_MODES | WEAK_TO_STRONG_AGGREGATIONS, EIR_THREE_TEACHERS,
-)
+) | dict.fromkeys(QUESTA_DEEPMATH_PROJECTIONS, ("2", "4"))
 SEQUENTIAL_PAIR_ORDERS = {"JUSTRL_THEN_QUESTA": (1, 2), "QUESTA_THEN_JUSTRL": (2, 1)}
 S2D_DIRECT_IDS = "s2d-direct-ids-v1"
 
@@ -136,6 +140,8 @@ def default_training_config(
         config["weak_to_strong_aggregation"] = WEAK_TO_STRONG_AGGREGATIONS[arm]
     if arm in RQ1_REWARD_CONTROLS:
         config["rq1_reward_control"] = RQ1_REWARD_CONTROLS[arm]
+    if arm in QUESTA_DEEPMATH_PROJECTIONS:
+        config["raw_reward_projection"] = QUESTA_DEEPMATH_PROJECTIONS[arm]
     return config
 
 

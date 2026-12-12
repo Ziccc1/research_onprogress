@@ -315,19 +315,125 @@ def rq1_reward_metrics(rewards, weighted_rewards):
     """Summarize the reward actually sent into the Direct-OPD objective."""
     raw = rewards.detach().cpu().numpy()
     centered_norm_sum = 0.0
+    weighted_norm_sum = 0.0
     for start in range(0, len(raw), _REWARD_GEOMETRY_CHUNK_SIZE):
-        rows = raw[start:start + _REWARD_GEOMETRY_CHUNK_SIZE].astype(np.float64)
-        centered_norm_sum += np.linalg.norm(_center_candidate_scores(rows), axis=-1).sum().item()
+        rows = slice(start, start + _REWARD_GEOMETRY_CHUNK_SIZE)
+        centered = _center_candidate_scores(raw[rows].astype(np.float64))
+        centered_norm_sum += np.linalg.norm(centered, axis=-1).sum().item()
+        weighted_norm_sum += weighted_rewards[rows].double().norm(dim=-1).sum().item()
+    mean = float(raw.mean(dtype=np.float64))
+    std = float(raw.std(dtype=np.float64))
     p90, p99, p999 = np.quantile(np.abs(raw), (0.90, 0.99, 0.999))
     return {
-        "rq1/reward/mean": float(raw.mean(dtype=np.float64)),
-        "rq1/reward/std": float(raw.std(dtype=np.float64)),
+        "rq1/reward/mean": mean,
+        "rq1/reward/std": std,
+        "rq1/reward/rms": math.hypot(mean, std),
         "rq1/reward/centered_l2_norm_mean": centered_norm_sum / len(raw),
         "rq1/reward/abs_p90": float(p90),
         "rq1/reward/abs_p99": float(p99),
         "rq1/reward/abs_p99_9": float(p999),
         "rq1/reward/student_weighted_mean": weighted_rewards.sum(dim=-1).mean().item(),
+        "rq1/reward/student_weighted_l2_norm_mean": weighted_norm_sum / len(raw),
     }
+
+
+def project_teacher_reward(anchor, added, *, component, collect_metrics):
+    """Split the added reward into two components whose sum recovers the original reward."""
+    if anchor.ndim != 2 or anchor.shape != added.shape or not anchor.numel():
+        raise ValueError("Reward projection requires nonempty, aligned [state, candidate] rewards")
+    reward = torch.empty_like(anchor, dtype=torch.float32)
+    totals = Counter()
+    alpha_samples = []
+    min_squared_norm = _EIR_GEOMETRY_MIN_NORM**2
+    for start in range(0, len(anchor), _REWARD_GEOMETRY_CHUNK_SIZE):
+        rows = slice(start, start + _REWARD_GEOMETRY_CHUNK_SIZE)
+        raw_anchor = anchor[rows].double()
+        raw_added = added[rows].double()
+        added_mean = raw_added.mean(dim=-1, keepdim=True)
+        q = _center_candidate_scores(raw_anchor)
+        d = raw_added - added_mean
+        q_squared_norm = q.square().sum(dim=-1)
+        dot = (q * d).sum(dim=-1)
+        has_anchor = q_squared_norm > min_squared_norm
+        # Keep the entire centered added signal in the residual when the anchor direction is unreliable.
+        alpha = (dot / q_squared_norm.clamp_min(min_squared_norm)).masked_fill_(~has_anchor, 0.0)
+        parallel = alpha[:, None] * q
+        orthogonal = d - parallel
+        selected = parallel if component == "parallel" else orthogonal
+        # Both arms share the same offset and together add exactly one full DeepMath reward.
+        reward[rows] = 0.5 * (raw_anchor + selected) + 0.25 * added_mean
+        if not collect_metrics:
+            continue
+
+        added_norm = d.norm(dim=-1)
+        parallel_norm = parallel.norm(dim=-1)
+        orthogonal_norm = orthogonal.norm(dim=-1)
+        totals["deepmath_norm"] += added_norm.sum().item()
+        totals["parallel_norm"] += parallel_norm.sum().item()
+        totals["orthogonal_norm"] += orthogonal_norm.sum().item()
+        totals["reward_norm"] += reward[rows].double().norm(dim=-1).sum().item()
+        totals["near_zero_anchor_count"] += (~has_anchor).sum().item()
+        alpha_samples.append(alpha[has_anchor])
+
+        has_added = added_norm > 0
+        totals["added_count"] += has_added.sum().item()
+        totals["parallel_ratio"] += (parallel_norm[has_added] / added_norm[has_added]).sum().item()
+        totals["orthogonal_ratio"] += (orthogonal_norm[has_added] / added_norm[has_added]).sum().item()
+
+        valid = has_anchor & (added_norm > _EIR_GEOMETRY_MIN_NORM)
+        valid_dot = dot[valid]
+        cosine = (valid_dot / (q_squared_norm[valid].sqrt() * added_norm[valid])).clamp(-1, 1)
+        totals["cosine_count"] += valid_dot.numel()
+        totals["cosine"] += cosine.sum().item()
+        totals["abs_cosine"] += cosine.abs().sum().item()
+        totals["positive"] += (valid_dot > 0).sum().item()
+        totals["negative"] += (valid_dot < 0).sum().item()
+
+    if not collect_metrics:
+        return reward, {}
+
+    raw = reward.detach().cpu().numpy()
+    p90, p99, p999 = np.quantile(raw, (0.90, 0.99, 0.999))
+    geometry = "reward_projection/geometry"
+    state_count = len(anchor)
+    stats = {
+        f"{geometry}/deepmath_l2_norm_mean": totals["deepmath_norm"] / state_count,
+        f"{geometry}/parallel_l2_norm_mean": totals["parallel_norm"] / state_count,
+        f"{geometry}/orthogonal_l2_norm_mean": totals["orthogonal_norm"] / state_count,
+        f"{geometry}/near_zero_anchor_ratio": totals["near_zero_anchor_count"] / state_count,
+        f"{geometry}/undefined_cosine_ratio": 1 - totals["cosine_count"] / state_count,
+        "reward_projection/reward/l2_norm_mean": totals["reward_norm"] / state_count,
+        "reward_projection/reward/mean": float(raw.mean(dtype=np.float64)),
+        "reward_projection/reward/std": float(raw.std(dtype=np.float64)),
+        "reward_projection/reward/p90": float(p90),
+        "reward_projection/reward/p99": float(p99),
+        "reward_projection/reward/p99_9": float(p999),
+    }
+    if added_count := totals["added_count"]:
+        stats[f"{geometry}/parallel_l2_ratio_mean"] = totals["parallel_ratio"] / added_count
+        stats[f"{geometry}/orthogonal_l2_ratio_mean"] = totals["orthogonal_ratio"] / added_count
+    if cosine_count := totals["cosine_count"]:
+        stats.update({
+            f"{geometry}/centered_cosine_mean": totals["cosine"] / cosine_count,
+            f"{geometry}/abs_centered_cosine_mean": totals["abs_cosine"] / cosine_count,
+            f"{geometry}/parallel_positive_ratio": totals["positive"] / cosine_count,
+            f"{geometry}/parallel_negative_ratio": totals["negative"] / cosine_count,
+            f"{geometry}/parallel_zero_ratio": 1 - (totals["positive"] + totals["negative"]) / cosine_count,
+        })
+    alpha = torch.cat(alpha_samples).detach().cpu().numpy()
+    if alpha.size:
+        p05, p25, median, p75, p95, p99 = np.quantile(alpha, (0.05, 0.25, 0.50, 0.75, 0.95, 0.99))
+        stats.update({
+            "reward_projection/alpha/mean": float(alpha.mean()),
+            "reward_projection/alpha/median": float(median),
+            "reward_projection/alpha/p05": float(p05),
+            "reward_projection/alpha/p25": float(p25),
+            "reward_projection/alpha/p75": float(p75),
+            "reward_projection/alpha/p95": float(p95),
+            "reward_projection/alpha/p99": float(p99),
+            "reward_projection/alpha/reversal_ratio": float((alpha < -1).mean()),
+        })
+    return reward, stats
 
 
 def three_teacher_eir_reward(shifts, average, *, select):

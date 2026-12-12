@@ -2123,9 +2123,11 @@ def test_rq1_controls_keep_student_coordinates_and_shuffle_deepmath_by_rank(tmp_
                 stats = run.diagnostics
                 assert stats["rq1/reward/mean"] == pytest.approx(expected.mean().item())
                 assert stats["rq1/reward/std"] == pytest.approx(expected.std(unbiased=False).item())
+                assert stats["rq1/reward/rms"] == pytest.approx(expected.square().mean().sqrt().item())
                 centered = expected - expected.mean(dim=-1, keepdim=True)
                 assert stats["rq1/reward/centered_l2_norm_mean"] == pytest.approx(centered.norm(dim=-1).mean().item())
                 assert stats["rq1/reward/student_weighted_mean"] == pytest.approx(weighted.sum(dim=-1).mean().item())
+                assert stats["rq1/reward/student_weighted_l2_norm_mean"] == pytest.approx(weighted.norm(dim=-1).mean())
                 for percentile, suffix in ((0.90, "90"), (0.99, "99"), (0.999, "99_9")):
                     key = "rq1/reward/abs_p" + suffix
                     assert stats[key] == pytest.approx(np.quantile(expected.abs().numpy(), percentile))
@@ -2142,3 +2144,114 @@ def test_rq1_shuffle_with_one_valid_state_preserves_reward():
     log_probs = torch.tensor([[-4., -1., -3.]])
     result = training.shuffle_rewards_by_student_rank(rewards, log_probs, np.random.default_rng(42))
     torch.testing.assert_close(result, rewards)
+
+
+@pytest.mark.parametrize("component", ["parallel", "orthogonal"])
+def test_questa_deepmath_raw_projection_uses_selected_component_and_common_offset(component, tmp_path, monkeypatch):
+    arm = f"QUESTA_DEEPMATH_{component.upper()}"
+    settings = dict(student_path="student", dataset="train", prompts=2, responses=1)
+    config = configuration.default_training_config("models", arm=arm, **settings)
+    baseline = configuration.default_training_config("models", arm="QUESTA_DEEPMATH", **settings)
+    assert config == {**baseline, "raw_reward_projection": component}
+    trainer = SimpleNamespace(
+        actor_rollout_wg=SimpleNamespace(world_size=1),
+        config=SimpleNamespace(trainer=SimpleNamespace(default_local_dir=str(tmp_path))),
+    )
+    batch = student_think_batch()
+    rollout = training.frozen_from_batch(batch, direct_ids=True)
+    mask = rollout.response_mask
+    batch.batch["old_log_probs"] = torch.zeros_like(mask, dtype=torch.float32)
+    unit = torch.tensor([1., -1., 0., 0.]).repeat(4)
+    cross = torch.tensor([0., 0., 2., -2.]).repeat(4)
+    anchor = torch.stack((unit, 2 * unit, torch.zeros_like(unit)))
+    parallel = torch.stack((3 * unit, -3 * unit, torch.zeros_like(unit)))
+    orthogonal = torch.stack((cross, 2 * cross, cross))
+    added = parallel + orthogonal
+    shifts = {
+        2: anchor + torch.tensor([4., -6., 2.])[:, None],
+        4: added + torch.tensor([8., 2., 3.])[:, None],
+    }
+    calls = []
+
+    def score_route(inputs, rollout, _group, *, pair, side, report, **kwargs):
+        calls.append((pair, side))
+        assert torch.equal(inputs["candidate_ids"], batch.batch["student_top_k_ids"])
+        scores = torch.full_like(inputs["candidate_ids"], -100., dtype=torch.float32)
+        if side == "post":
+            scores[rollout.response_mask] += shifts[pair]
+        report[pair, side] = (scores, torch.zeros_like(scores, dtype=torch.uint8))
+        return scores, f"{pair}_{side}"
+
+    monkeypatch.setattr(training, "score_teacher_route", score_route)
+    monkeypatch.setattr(metrics, "_REWARD_GEOMETRY_CHUNK_SIZE", 2)
+    resources = {2: None, 4: None}
+    routes = set(configuration.teacher_score_routes(config).values())
+    groups = dict.fromkeys(configuration.worker_role(*route) for route in routes)
+    run = training.DenseTraining(trainer, config, config)
+    selected = parallel if component == "parallel" else orthogonal
+    expected = 0.5 * (shifts[2] + selected) + 0.25 * shifts[4].mean(dim=-1, keepdim=True)
+
+    for step in (10, 11):
+        calls.clear()
+        result = run.score(batch, resources, groups, step)
+        assert set(calls) == routes and len(calls) == 4
+        torch.testing.assert_close(result["delta_log_ratio"][mask], expected)
+        torch.testing.assert_close(result["rm_scores"][mask], expected * rollout.student_q[mask])
+        assert not result["delta_log_ratio"][~mask].any()
+        assert not result["rm_scores"][~mask].any()
+        assert update.DIRECT_OPD_LOSS_MASK not in result
+
+        stats = run.diagnostics
+        if step == 11:
+            assert not any(key.startswith("reward_projection/") for key in stats)
+            continue
+        geom = "reward_projection/geometry/"
+        norms = added.norm(dim=-1)
+        assert stats[geom + "deepmath_l2_norm_mean"] == pytest.approx(norms.mean().item())
+        for name, vectors in (("parallel", parallel), ("orthogonal", orthogonal)):
+            norm = vectors.norm(dim=-1)
+            assert stats[geom + f"{name}_l2_norm_mean"] == pytest.approx(norm.mean().item())
+            assert stats[geom + f"{name}_l2_ratio_mean"] == pytest.approx((norm / norms).mean().item())
+        assert stats[geom + "near_zero_anchor_ratio"] == pytest.approx(1 / 3)
+        assert stats[geom + "undefined_cosine_ratio"] == pytest.approx(1 / 3)
+        assert stats[geom + "centered_cosine_mean"] == pytest.approx((3 / math.sqrt(13) - 3 / 5) / 2)
+        assert stats[geom + "abs_centered_cosine_mean"] == pytest.approx((3 / math.sqrt(13) + 3 / 5) / 2)
+        assert stats[geom + "parallel_positive_ratio"] == stats[geom + "parallel_negative_ratio"] == 0.5
+        assert stats[geom + "parallel_zero_ratio"] == 0
+        alpha = "reward_projection/alpha/"
+        assert stats[alpha + "mean"] == stats[alpha + "median"] == 0.75
+        assert stats[alpha + "reversal_ratio"] == 0.5
+        for percentile in (5, 25, 75, 95, 99):
+            assert stats[alpha + f"p{percentile:02}"] == pytest.approx(np.percentile([-1.5, 3.0], percentile))
+        reward = "reward_projection/reward/"
+        assert stats[reward + "l2_norm_mean"] == pytest.approx(expected.norm(dim=-1).mean().item())
+        assert stats[reward + "mean"] == pytest.approx(expected.mean().item())
+        assert stats[reward + "std"] == pytest.approx(expected.std(unbiased=False).item())
+        for percentile, suffix in ((0.90, "90"), (0.99, "99"), (0.999, "99_9")):
+            assert stats[reward + "p" + suffix] == pytest.approx(np.quantile(expected.numpy(), percentile))
+
+
+def test_reward_projection_recovers_full_average_with_near_zero_anchor_and_constant_rewards():
+    q = torch.tensor([[1e-7, -1e-7, 0., 0.], [3., 1., 2., 2.], [1., -1., 0., 0.], [4., 2., 3., 3.]])
+    d = torch.tensor([[2., -2., 4., -4.], [5., 5., 5., 5.], [0., 0., 2., -2.], [-2., 0., -1., -1.]])
+    parallel, stats = metrics.project_teacher_reward(q, d, component="parallel", collect_metrics=True)
+    orthogonal, _ = metrics.project_teacher_reward(q, d, component="orthogonal", collect_metrics=False)
+    torch.testing.assert_close(parallel[0], 0.5 * q[0])
+    torch.testing.assert_close(orthogonal[0], 0.5 * (q[0] + d[0]))
+    torch.testing.assert_close(parallel + orthogonal - 0.5 * q, 0.5 * q + 0.5 * d)
+    for arm in (parallel, orthogonal):
+        torch.testing.assert_close(arm[1], 0.5 * q[1] + 1.25)
+    geometry = "reward_projection/geometry/"
+    assert stats[geometry + "parallel_negative_ratio"] == stats[geometry + "parallel_zero_ratio"] == 0.5
+    assert stats[geometry + "near_zero_anchor_ratio"] == 0.25
+    assert stats[geometry + "undefined_cosine_ratio"] == 0.5
+    assert stats[geometry + "parallel_l2_ratio_mean"] == pytest.approx(1 / 3)
+    assert stats["reward_projection/alpha/mean"] == pytest.approx(-1 / 3)
+    assert stats["reward_projection/alpha/reversal_ratio"] == 0
+
+    _, zero_stats = metrics.project_teacher_reward(q, torch.zeros_like(d), component="parallel", collect_metrics=True)
+    assert zero_stats[geometry + "undefined_cosine_ratio"] == 1
+    assert geometry + "centered_cosine_mean" not in zero_stats
+    assert geometry + "parallel_l2_ratio_mean" not in zero_stats
+    _, unusable = metrics.project_teacher_reward(q[:1], d[:1], component="parallel", collect_metrics=True)
+    assert "reward_projection/alpha/reversal_ratio" not in unusable

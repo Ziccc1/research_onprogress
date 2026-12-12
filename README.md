@@ -19,6 +19,7 @@
 
 | 实验系列 | 训练臂（`ARM`） | 说明 |
 |---|---|---|
+| **QuestA + DeepMath 投影对照** | `QUESTA_DEEPMATH_PARALLEL`, `QUESTA_DEEPMATH_ORTHOGONAL` | 对逐位置中心化后的 DeepMath 奖励做正交分解，按分量等权融合，并恢复公共偏移以对齐原始 Full Average。 |
 | **RQ1 机理对照** | `QUESTA_HALF_REWARD`, `QUESTA_DEEPMATH_SHUFFLED` | Half 将 QuestA 的隐式奖励减半。Shuffled 按 Student 候选排名对齐后，在 batch 内置换 DeepMath 的完整奖励向量，再与 QuestA 等权融合。 |
 | **Weak-to-Strong OPD** | `W2S_AVG_3`, `W2S_SUM_3` | Qwen3-4B Student，JustRL、QuestA、DeepMath 每步评分并复用 Reference。分别对三份原始隐式奖励取均值或求和。 |
 | **三 Teacher EIR** | `EIR_AVG_3`, `EIR_ANGLE` | JustRL、QuestA、DeepMath 每步评分。Avg-3 等权平均三份原始奖励。Angle 逐位置选择融合向量与两位教师的绝对夹角差最小的 Pair，再平均两份原始奖励。 |
@@ -69,7 +70,21 @@ bash scripts/Multi-Direct-OPD.sh QUESTA_DEEPMATH_SHUFFLED
 
 同口径基线使用 `E2`（QuestA）和 `QUESTA_DEEPMATH`（等权融合）。四组通过 `Multi-Direct-OPD.sh` 启动，默认 Qwen3-1.7B、Adaptive KL、300 步训练、每 20 步验证。Half 仅评分 QuestA 和 Nemotron reference。Shuffled 每步按训练 seed 和全局步数生成随机循环置换，在整个 batch 的有效 token state 间交换完整 DeepMath 奖励向量，再按各 state 的 Student Top-16 排名对齐。每个 donor 恰好使用一次。仅有一个有效 state 时使用原向量。
 
-四组每 10 步在 `rq1/reward/` 记录实际训练奖励的均值、总体标准差、绝对值 P90/P99/P99.9、逐 state 的 Centered L2 Norm 均值，以及逐 state 的 Student 加权奖励均值（候选维求和后跨 state 平均）。同频率记录 `rq1/student/entropy_nats`。已有监控包括 `student/gradient_norm_pre_clip`、`student/kl_to_initial_estimate_nats`、`actor/adaptive_kl_coef_after`、`student/response_length_mean_tokens` 和 `val/aime24_aime25/avg@32`。
+四组每 10 步在 `rq1/reward/` 记录实际训练奖励的均值、总体标准差、RMS、绝对值 P90/P99/P99.9、逐 state 的 Centered L2 Norm 均值，以及 Student 加权奖励向量的 L2 均值和逐 state 加权奖励均值。同频率记录 `rq1/student/entropy_nats`。已有监控包括 `student/gradient_norm_pre_clip`、`student/kl_to_initial_estimate_nats`、`actor/adaptive_kl_coef_after`、`student/response_length_mean_tokens` 和 `val/aime24_aime25/avg@32`。
+
+### QuestA + DeepMath Raw Projection
+
+```bash
+# 两个独立的 8 卡节点各运行一条
+bash scripts/Multi-Direct-OPD.sh QUESTA_DEEPMATH_PARALLEL
+bash scripts/Multi-Direct-OPD.sh QUESTA_DEEPMATH_ORTHOGONAL
+```
+
+两组沿用 `QUESTA_DEEPMATH` 的评分 checkpoint、Qwen3-1.7B 初始化、Adaptive KL 和训练配置，默认用 SwanLab。每个有效 reply state 在相同的 Student Top-16 候选上分别中心化 QuestA（`q`）和 DeepMath（`d`），以 FP64 计算 `α = dot(d, q) / ||q||²`。当 `||q|| ≤ 1e-6` 时，平行分量记为零，正交分量取 `d`。
+
+训练时保留完整的原始 QuestA 奖励，DeepMath 在该 state 的均值平分给两个分量。两组分别使用 `(r_Q + d_parallel + mean(r_D)/2) / 2` 和 `(r_Q + d_orthogonal + mean(r_D)/2) / 2`，再用原有 Student Top-16 概率加权。在同一个 rollout 上，两组奖励相加再减去 `r_Q/2` 即还原原始 Full Average `(r_Q + r_D)/2`。
+
+每 10 步记录 `reward_projection/geometry/` 下的 DeepMath 及两种分量的逐 state 平均 L2，另对 DeepMath L2 非零的 state 记录分量 L2 与 DeepMath L2 的比值均值。Centered Cosine 和投影符号比例统计两个中心化向量的 L2 均大于 `1e-6` 的 state，同时记录不满足条件的比例。`reward_projection/alpha/` 对 QuestA L2 大于 `1e-6` 的 state 记录 α 的均值、中位数、P5/P25/P75/P95/P99 和 `α < -1` 的反转率。`reward_projection/reward/` 记录 Student 加权前的融合 L2 均值、Mean、Std 和有符号 P90/P99/P99.9。`rq1/reward/rms` 和 `rq1/reward/student_weighted_l2_norm_mean` 分别记录原始融合奖励的 RMS 和实际传入优势计算的逐 state 加权向量 L2 均值。
 
 ### Weak-to-Strong 奖励诊断
 

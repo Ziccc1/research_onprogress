@@ -33,6 +33,7 @@ from .direct_opd_metrics import (
     centered_cosine_below,
     implicit_reward_metrics,
     mean_euclidean_distance,
+    project_teacher_reward,
     rq1_reward_metrics,
     stable_prompt_key,
     state_centered_cosines,
@@ -358,9 +359,16 @@ class DenseTraining:
             or set(config["pairs"]) != ({"2"} if self.rq1_reward_control == "half" else {"2", "4"})
         ):
             raise ValueError("RQ1 controls require Direct-ID QuestA, plus DeepMath for the shuffled control")
+        self.reward_projection = config.get("raw_reward_projection")
+        if self.reward_projection is not None and (
+            self.reward_projection not in {"parallel", "orthogonal"} or config["contract"] != S2D_DIRECT_IDS
+            or set(config["pairs"]) != {"2", "4"} or config.get("pair_schedule") is not None
+        ):
+            raise ValueError("Reward projection requires simultaneous Direct-ID QuestA and DeepMath scoring")
         arm = getattr(trainer.config, "direct_opd_training_arm", None)
         self.rq1_diagnostics = config.get("contract") == S2D_DIRECT_IDS and (
-            self.rq1_reward_control is not None or arm in {"E2", "QUESTA_DEEPMATH"}
+            self.rq1_reward_control is not None or self.reward_projection is not None
+            or arm in {"E2", "QUESTA_DEEPMATH"}
         )
         self.weak_to_strong_aggregation = config.get("weak_to_strong_aggregation")
         if self.weak_to_strong_aggregation is not None and (
@@ -459,6 +467,12 @@ class DenseTraining:
                         pair_shifts[4], rollout.student_log_probs[rollout.response_mask], rng,
                     )
                     combined = 0.5 * pair_shifts[2] + 0.5 * shuffled
+                elif self.reward_projection is not None:
+                    combined, projection_metrics = project_teacher_reward(
+                        pair_shifts[2], pair_shifts[4],
+                        component=self.reward_projection, collect_metrics=step % 10 == 0,
+                    )
+                    self.diagnostics.update(projection_metrics)
                 elif self.weak_to_strong_aggregation is not None:
                     combined = weak_to_strong_reward(pair_shifts, self.weak_to_strong_aggregation)
                     if collect_risk:
