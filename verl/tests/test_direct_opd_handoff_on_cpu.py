@@ -2152,7 +2152,7 @@ def test_questa_deepmath_raw_projection_uses_selected_component_and_common_offse
     settings = dict(student_path="student", dataset="train", prompts=2, responses=1)
     config = configuration.default_training_config("models", arm=arm, **settings)
     baseline = configuration.default_training_config("models", arm="QUESTA_DEEPMATH", **settings)
-    assert config == {**baseline, "raw_reward_projection": component}
+    assert config == {**baseline, "full_mean_reward_projection": component}
     trainer = SimpleNamespace(
         actor_rollout_wg=SimpleNamespace(world_size=1),
         config=SimpleNamespace(trainer=SimpleNamespace(default_local_dir=str(tmp_path))),
@@ -2189,13 +2189,15 @@ def test_questa_deepmath_raw_projection_uses_selected_component_and_common_offse
     groups = dict.fromkeys(configuration.worker_role(*route) for route in routes)
     run = training.DenseTraining(trainer, config, config)
     selected = parallel if component == "parallel" else orthogonal
-    expected = 0.5 * (shifts[2] + selected) + 0.25 * shifts[4].mean(dim=-1, keepdim=True)
+    expected = 0.5 * (shifts[2] + selected + shifts[4].mean(dim=-1, keepdim=True))
+    full_mean = (0.5 * (shifts[2] + shifts[4])).mean(dim=-1)
 
     for step in (10, 11):
         calls.clear()
         result = run.score(batch, resources, groups, step)
         assert set(calls) == routes and len(calls) == 4
         torch.testing.assert_close(result["delta_log_ratio"][mask], expected)
+        torch.testing.assert_close(result["delta_log_ratio"][mask].mean(dim=-1), full_mean)
         torch.testing.assert_close(result["rm_scores"][mask], expected * rollout.student_q[mask])
         assert not result["delta_log_ratio"][~mask].any()
         assert not result["rm_scores"][~mask].any()
@@ -2231,16 +2233,18 @@ def test_questa_deepmath_raw_projection_uses_selected_component_and_common_offse
             assert stats[reward + "p" + suffix] == pytest.approx(np.quantile(expected.numpy(), percentile))
 
 
-def test_reward_projection_recovers_full_average_with_near_zero_anchor_and_constant_rewards():
+def test_reward_projection_keeps_full_mean_with_near_zero_anchor_and_constant_rewards():
     q = torch.tensor([[1e-7, -1e-7, 0., 0.], [3., 1., 2., 2.], [1., -1., 0., 0.], [4., 2., 3., 3.]])
     d = torch.tensor([[2., -2., 4., -4.], [5., 5., 5., 5.], [0., 0., 2., -2.], [-2., 0., -1., -1.]])
     parallel, stats = metrics.project_teacher_reward(q, d, component="parallel", collect_metrics=True)
     orthogonal, _ = metrics.project_teacher_reward(q, d, component="orthogonal", collect_metrics=False)
     torch.testing.assert_close(parallel[0], 0.5 * q[0])
     torch.testing.assert_close(orthogonal[0], 0.5 * (q[0] + d[0]))
-    torch.testing.assert_close(parallel + orthogonal - 0.5 * q, 0.5 * q + 0.5 * d)
+    common_reward = 0.5 * (q + d.mean(dim=-1, keepdim=True))
+    full_reward = 0.5 * (q + d)
+    torch.testing.assert_close(parallel + orthogonal - common_reward, full_reward)
     for arm in (parallel, orthogonal):
-        torch.testing.assert_close(arm[1], 0.5 * q[1] + 1.25)
+        torch.testing.assert_close(arm[1], full_reward[1])
     geometry = "reward_projection/geometry/"
     assert stats[geometry + "parallel_negative_ratio"] == stats[geometry + "parallel_zero_ratio"] == 0.5
     assert stats[geometry + "near_zero_anchor_ratio"] == 0.25

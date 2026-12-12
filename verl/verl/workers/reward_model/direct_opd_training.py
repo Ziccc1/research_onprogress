@@ -359,7 +359,7 @@ class DenseTraining:
             or set(config["pairs"]) != ({"2"} if self.rq1_reward_control == "half" else {"2", "4"})
         ):
             raise ValueError("RQ1 controls require Direct-ID QuestA, plus DeepMath for the shuffled control")
-        self.reward_projection = config.get("raw_reward_projection")
+        self.reward_projection = config.get("full_mean_reward_projection")
         if self.reward_projection is not None and (
             self.reward_projection not in {"parallel", "orthogonal"} or config["contract"] != S2D_DIRECT_IDS
             or set(config["pairs"]) != {"2", "4"} or config.get("pair_schedule") is not None

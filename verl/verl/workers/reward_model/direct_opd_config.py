@@ -141,7 +141,7 @@ def default_training_config(
     if arm in RQ1_REWARD_CONTROLS:
         config["rq1_reward_control"] = RQ1_REWARD_CONTROLS[arm]
     if arm in QUESTA_DEEPMATH_PROJECTIONS:
-        config["raw_reward_projection"] = QUESTA_DEEPMATH_PROJECTIONS[arm]
+        config["full_mean_reward_projection"] = QUESTA_DEEPMATH_PROJECTIONS[arm]
     return config
 
 

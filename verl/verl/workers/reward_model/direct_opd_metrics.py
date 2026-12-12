@@ -338,7 +338,7 @@ def rq1_reward_metrics(rewards, weighted_rewards):
 
 
 def project_teacher_reward(anchor, added, *, component, collect_metrics):
-    """Split the added reward into two components whose sum recovers the original reward."""
+    """Average the anchor with the added reward's full mean and one centered component."""
     if anchor.ndim != 2 or anchor.shape != added.shape or not anchor.numel():
         raise ValueError("Reward projection requires nonempty, aligned [state, candidate] rewards")
     reward = torch.empty_like(anchor, dtype=torch.float32)
@@ -360,8 +360,7 @@ def project_teacher_reward(anchor, added, *, component, collect_metrics):
         parallel = alpha[:, None] * q
         orthogonal = d - parallel
         selected = parallel if component == "parallel" else orthogonal
-        # Both arms share the same offset and together add exactly one full DeepMath reward.
-        reward[rows] = 0.5 * (raw_anchor + selected) + 0.25 * added_mean
+        reward[rows] = 0.5 * (raw_anchor + added_mean + selected)
         if not collect_metrics:
             continue
 
