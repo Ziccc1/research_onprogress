@@ -14,6 +14,7 @@
 
 """Dense direct-ID Teacher scoring on whole causal trajectories."""
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from time import monotonic
 
@@ -68,10 +69,12 @@ def sequence_inputs(rollout, max_input_tokens, *, include_sampled_action=False):
         raise ValueError("TEACHER_INPUT_LIMIT")
     ids = raw_ids.new_zeros((len(mask), width))
     pos = torch.zeros_like(ids)
-    for row in active.nonzero().flatten().tolist():
-        keep = attention[row].nonzero().flatten()[:-1]
-        ids[row, :len(keep)] = raw_ids[row, keep]
-        pos[row, :len(keep)] = positions[row, keep]
+    col_idx = attention.long().cumsum(dim=-1) - 1
+    keep_mask = attention & active.unsqueeze(-1) & (col_idx < lengths.unsqueeze(-1))
+    keep_rows, keep_src = keep_mask.nonzero(as_tuple=True)
+    keep_dst = col_idx[keep_rows, keep_src]
+    ids[keep_rows, keep_dst] = raw_ids[keep_rows, keep_src]
+    pos[keep_rows, keep_dst] = positions[keep_rows, keep_src]
     if (pos < 0).any():
         raise ValueError("Invalid Student position IDs")
     predictors = (prompt_lengths[:, None] - 1 + torch.arange(mask.shape[1])).masked_fill(~mask, -1)
@@ -84,7 +87,8 @@ def sequence_inputs(rollout, max_input_tokens, *, include_sampled_action=False):
 
 @torch.no_grad()
 def score_teacher_sequences(
-    model, inputs, *, device, token_budget, logit_chunk_size, vocab_size, project_response_only=False,
+    model, inputs, *, device, token_budget, logit_chunk_size, vocab_size,
+    project_response_only=False, dynamic_batching=False,
 ):
     """Forward each sequence once, then gather valid response rows in bounded FP32 chunks."""
     ids = inputs["input_ids"].to(device)
@@ -95,12 +99,29 @@ def score_teacher_sequences(
     scores = torch.zeros_like(candidates, dtype=torch.float32)
     failures = torch.zeros_like(candidates, dtype=torch.uint8)
     lengths = attention.sum(-1).cpu()
-    # The shared width gives every FSDP rank the same number of forwards.
-    rows_per_forward = max(1, token_budget // ids.shape[1])
-    if ids.shape[1] > token_budget or logit_chunk_size < 1:
+    if int(lengths.max()) > token_budget or logit_chunk_size < 1:
         raise ValueError("Teacher scoring budget cannot fit the input")
     device_type = torch.device(device).type
-    for rows in lengths.argsort(stable=True).split(rows_per_forward):
+    sorted_rows = lengths.argsort(stable=True)
+    if dynamic_batching:
+        batches = []
+        current = []
+        for idx in sorted_rows.tolist():
+            seq_len = int(lengths[idx])
+            if current and (len(current) + 1) * seq_len > token_budget:
+                batches.append(torch.tensor(current, dtype=torch.long))
+                current = [idx]
+            else:
+                current.append(idx)
+        if current:
+            batches.append(torch.tensor(current, dtype=torch.long))
+    else:
+        if ids.shape[1] > token_budget:
+            raise ValueError("Teacher scoring budget cannot fit the input")
+        # The shared width gives every FSDP rank the same number of forwards.
+        rows_per_forward = max(1, token_budget // ids.shape[1])
+        batches = sorted_rows.split(rows_per_forward)
+    for rows in batches:
         width = int(lengths[rows[-1]])
         rows = rows.to(device)
         local_ids = ids[rows, :width]
@@ -192,7 +213,11 @@ def prepare_teacher_shards(inputs, ranks, sequences_per_rank, *, put=None):
             {name: _compact_rpc_tensor(value) for name, value in zip(chunk, values, strict=True)}
             for values in zip(*(value.chunk(ranks) for value in chunk.values()), strict=True)
         ]
-        digests = [dense_payload_digest(shard, INPUT_FIELDS) for shard in shards]
+        if len(shards) > 1:
+            with ThreadPoolExecutor(max_workers=min(8, len(shards))) as pool:
+                digests = list(pool.map(lambda shard: dense_payload_digest(shard, INPUT_FIELDS), shards))
+        else:
+            digests = [dense_payload_digest(shard, INPUT_FIELDS) for shard in shards]
         row_ids = [shard["row_ids"] for shard in shards]
         yield start, end, row_ids, [put(shard) for shard in shards] if put else shards, digests
 

@@ -13,6 +13,10 @@
 # limitations under the License.
 
 from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor
+import multiprocessing
+import os
+import pickle
 from typing import Any
 
 import torch
@@ -21,6 +25,19 @@ from verl import DataProto
 from verl.utils.reward_score import default_compute_score
 from verl.workers.reward_manager import register
 from verl.workers.reward_manager.abstract import AbstractRewardManager
+
+
+def _run_compute_score_batch(args):
+    compute_score, items = args
+    return [
+        compute_score(
+            data_source=data_source,
+            solution_str=response_str,
+            ground_truth=ground_truth,
+            extra_info=extra_info,
+        )
+        for data_source, response_str, ground_truth, extra_info in items
+    ]
 
 
 @register("naive")
@@ -62,46 +79,98 @@ class NaiveRewardManager(AbstractRewardManager):
         reward_extra_info = defaultdict(list)
 
         already_print_data_sources = {}
+        n_items = len(data)
+        if n_items == 0:
+            if return_dict:
+                return {"reward_tensor": reward_tensor, "reward_extra_info": reward_extra_info}
+            return reward_tensor
 
-        for i in range(len(data)):
-            data_item = data[i]  # DataProtoItem
+        prompts = data.batch["prompts"]
+        responses = data.batch["responses"]
+        attention_mask = data.batch["attention_mask"]
+        prompt_length = prompts.shape[-1]
+        valid_prompt_lengths = attention_mask[:, :prompt_length].sum(dim=-1).tolist()
+        valid_response_lengths = attention_mask[:, prompt_length:].sum(dim=-1).tolist()
 
-            prompt_ids = data_item.batch["prompts"]
+        if os.environ.get("OPD_FAST_REWARD_MANAGER", "1") == "0":
+            valid_response_ids_list = [
+                responses[i, : int(valid_response_lengths[i])] for i in range(n_items)
+            ]
+            response_strs = [self.tokenizer.decode(ids, skip_special_tokens=True) for ids in valid_response_ids_list]
+        else:
+            valid_response_ids_list = [
+                responses[i, : int(valid_response_lengths[i])].tolist() for i in range(n_items)
+            ]
+            response_strs = self.tokenizer.batch_decode(valid_response_ids_list, skip_special_tokens=True)
 
-            prompt_length = prompt_ids.shape[-1]
+        reward_models = data.non_tensor_batch["reward_model"]
+        data_sources = data.non_tensor_batch[self.reward_fn_key]
+        extra_infos = data.non_tensor_batch.get("extra_info", None)
+        num_turns_arr = data.non_tensor_batch.get("__num_turns__", None)
+        rollout_reward_scores_arr = data.non_tensor_batch.get("reward_scores", None)
 
-            valid_prompt_length = data_item.batch["attention_mask"][:prompt_length].sum()
-            valid_prompt_ids = prompt_ids[-valid_prompt_length:]
-
-            response_ids = data_item.batch["responses"]
-            valid_response_length = data_item.batch["attention_mask"][prompt_length:].sum()
-            valid_response_ids = response_ids[:valid_response_length]
-
-            # decode
-            prompt_str = self.tokenizer.decode(valid_prompt_ids, skip_special_tokens=True)
-            response_str = self.tokenizer.decode(valid_response_ids, skip_special_tokens=True)
-
+        tasks = []
+        for i in range(n_items):
+            response_str = response_strs[i]
             if self.enable_format_reward:
-                if r"\boxed" in response_str:
-                    format_score = 1.0
-                else:
-                    format_score = 0.0
-                format_tensor[i] = format_score
-
-            ground_truth = data_item.non_tensor_batch["reward_model"]["ground_truth"]
-            data_source = data_item.non_tensor_batch[self.reward_fn_key]
-            extra_info = data_item.non_tensor_batch.get("extra_info", {})
-            num_turns = data_item.non_tensor_batch.get("__num_turns__", None)
-            rollout_reward_scores = data_item.non_tensor_batch.get("reward_scores", {})
-            extra_info["num_turns"] = num_turns
-            extra_info["rollout_reward_scores"] = rollout_reward_scores
-
-            score = self.compute_score(
-                data_source=data_source,
-                solution_str=response_str,
-                ground_truth=ground_truth,
-                extra_info=extra_info,
+                format_tensor[i] = 1.0 if r"\boxed" in response_str else 0.0
+            ground_truth = reward_models[i]["ground_truth"]
+            data_source = data_sources[i]
+            extra_info = dict(extra_infos[i]) if extra_infos is not None and extra_infos[i] is not None else {}
+            extra_info["num_turns"] = num_turns_arr[i] if num_turns_arr is not None else None
+            extra_info["rollout_reward_scores"] = (
+                rollout_reward_scores_arr[i] if rollout_reward_scores_arr is not None else {}
             )
+            tasks.append((data_source, response_str, ground_truth, extra_info))
+
+        can_parallel = (
+            os.environ.get("OPD_FAST_REWARD_MANAGER", "1") != "0"
+            and n_items >= 8
+            and "fork" in multiprocessing.get_all_start_methods()
+        )
+        if can_parallel:
+            try:
+                pickle.dumps(self.compute_score)
+            except Exception:
+                can_parallel = False
+
+        if can_parallel:
+            max_workers = min(32, os.cpu_count() or 1, max(1, n_items // 4))
+            chunk_size = max(1, (n_items + max_workers - 1) // max_workers)
+            chunks = [
+                (self.compute_score, tasks[start : start + chunk_size])
+                for start in range(0, n_items, chunk_size)
+            ]
+            pool = getattr(self, "_process_pool", None)
+            if pool is None or getattr(self, "_process_pool_workers", 0) < min(max_workers, len(chunks)):
+                if pool is not None:
+                    pool.shutdown(wait=False)
+                pool = ProcessPoolExecutor(
+                    max_workers=max_workers,
+                    mp_context=multiprocessing.get_context("fork"),
+                )
+                self._process_pool = pool
+                self._process_pool_workers = max_workers
+            scores = []
+            for chunk_scores in pool.map(_run_compute_score_batch, chunks):
+                scores.extend(chunk_scores)
+        else:
+            scores = [
+                self.compute_score(
+                    data_source=data_source,
+                    solution_str=response_str,
+                    ground_truth=ground_truth,
+                    extra_info=extra_info,
+                )
+                for data_source, response_str, ground_truth, extra_info in tasks
+            ]
+
+        for i in range(n_items):
+            data_source = data_sources[i]
+            response_str = response_strs[i]
+            ground_truth = tasks[i][2]
+            score = scores[i]
+            valid_response_length = int(valid_response_lengths[i])
 
             if isinstance(score, dict):
                 reward = score["score"]
@@ -118,6 +187,9 @@ class NaiveRewardManager(AbstractRewardManager):
 
             if already_print_data_sources[data_source] < self.num_examine:
                 already_print_data_sources[data_source] += 1
+                valid_prompt_len = int(valid_prompt_lengths[i])
+                valid_prompt_ids = prompts[i, -valid_prompt_len:] if valid_prompt_len > 0 else prompts[i, :0]
+                prompt_str = self.tokenizer.decode(valid_prompt_ids, skip_special_tokens=True)
                 print("[prompt]", prompt_str)
                 print("[response]", response_str)
                 print("[ground_truth]", ground_truth)

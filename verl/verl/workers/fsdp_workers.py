@@ -589,7 +589,11 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         # TODO: add transformer policy
         # We force reference policy to use CPUOffload to save memory.
         # We force turn off CPUOffload for actor because it causes incorrect results when using grad accumulation
-        cpu_offload = None if role == "actor" else CPUOffload(offload_params=True)
+        cpu_offload = (
+            None
+            if (role == "actor" or not fsdp_config.get("param_offload", True))
+            else CPUOffload(offload_params=True)
+        )
         fsdp_strategy = self.config.actor.strategy
         if fsdp_strategy == "fsdp":
             actor_module_fsdp = FSDP(
@@ -615,7 +619,11 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 self._is_offload_param = False
                 self._is_offload_optimizer = False
             else:
-                cpu_offload = None if role == "actor" else CPUOffloadPolicy(pin_memory=True)
+                cpu_offload = (
+                    None
+                    if (role == "actor" or not fsdp_config.get("param_offload", True))
+                    else CPUOffloadPolicy(pin_memory=True)
+                )
 
             fsdp_kwargs = {
                 "mesh": fsdp_mesh,
@@ -752,7 +760,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         """Context switch hybridengine to rollout mode."""
         timing = {} if timing is None else timing
         with simple_timer("rollout_sync_initial_cache", timing):
-            aggressive_empty_cache(force_sync=True)
+            if self.config.rollout.free_cache_engine:
+                aggressive_empty_cache(force_sync=True)
 
         log_gpu_memory_usage("Before load_fsdp_model_to_gpu", logger=logger)
         if self._is_offload_param:
@@ -837,7 +846,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         log_gpu_memory_usage("After update_weights", logger=logger)
         del params, per_tensor_param
         with simple_timer("rollout_sync_final_cache", timing):
-            aggressive_empty_cache(force_sync=True)
+            if self.config.rollout.free_cache_engine:
+                get_torch_device().empty_cache()
         with simple_timer("rollout_sync_resume_kv", timing):
             if self.config.rollout.free_cache_engine:
                 await self.rollout.resume(tags=["kv_cache"])
@@ -858,7 +868,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         self.actor_module_fsdp.train()
 
         # add empty cache after each compute
-        aggressive_empty_cache(force_sync=True)
+        if self.config.rollout.free_cache_engine:
+            aggressive_empty_cache(force_sync=True)
 
         set_expandable_segments(True)
 
@@ -1162,7 +1173,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         output = output.to("cpu")
 
         # clear kv cache
-        get_torch_device().empty_cache()
+        if self.config.rollout.free_cache_engine:
+            get_torch_device().empty_cache()
         return output
 
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="actor"))
@@ -1987,7 +1999,8 @@ class RewardModelWorker(Worker, DistProfilerExtension):
 
         # note that we have to create model in fp32. Otherwise, the optimizer is in bf16, which is incorrect
         init_context = get_init_weight_context_manager(
-            use_meta_tensor=not model_config.tie_word_embeddings, mesh=self.device_mesh
+            use_meta_tensor=(not model_config.tie_word_embeddings) and not config.get("opd_unsharded", False),
+            mesh=self.device_mesh,
         )
 
         # get dtype from config, default to bf16 for backward compatibility
@@ -2034,6 +2047,10 @@ class RewardModelWorker(Worker, DistProfilerExtension):
                 install_response_projection(reward_module)
 
             reward_module.to(model_dtype)
+
+        if config.get("opd_unsharded", False):
+            reward_module.to(get_device_id())
+            return reward_module
 
         auto_wrap_policy = get_fsdp_wrap_policy(module=reward_module, config=self.config.model.fsdp_config)
 
@@ -2256,6 +2273,7 @@ class RewardModelWorker(Worker, DistProfilerExtension):
                 token_budget=token_budget, logit_chunk_size=logit_chunk_size,
                 vocab_size=self.reward_module.config.vocab_size,
                 project_response_only=self.config.get("opd_response_projection", False),
+                dynamic_batching=self.config.get("opd_unsharded", False),
             )
         return SequenceReply(self.rank, revision, digest, scores, failures, memory or None)
 
