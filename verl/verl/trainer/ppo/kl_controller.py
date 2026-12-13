@@ -1,3 +1,8 @@
+def half_reward_kl_loss_coef(step: int) -> float:
+    """Replay the Half Reward coefficient applied on each global Actor update."""
+    return max(0.5, 2.5 * 0.99**step)
+
+
 def update_kl_loss_coef_from_reward(
     current_coef: float,
     reward_mean: float,

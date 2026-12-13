@@ -1313,6 +1313,18 @@ def test_formal_entry_rejects_disabling_adaptive_kl():
         admission.require_baseline_runtime(config, formal=True)
 
 
+def test_controlled_kl_requires_the_initial_student_penalty_and_disables_adaptive_kl():
+    actor = {"use_kl_loss": True, "adaptive_kl_loss_coef": False}
+    config = SimpleNamespace(
+        actor_rollout_ref=SimpleNamespace(model={}, actor=actor, rollout={}), data={}, reward_model={},
+    )
+    admission.require_baseline_runtime(config, formal=True, controlled_kl=True)
+    for use_kl_loss, adaptive_kl in ((False, False), (True, True)):
+        actor.update(use_kl_loss=use_kl_loss, adaptive_kl_loss_coef=adaptive_kl)
+        with pytest.raises(ValueError, match="with Adaptive KL disabled"):
+            admission.require_baseline_runtime(config, formal=True, controlled_kl=True)
+
+
 @pytest.mark.parametrize(
     ("name", "changed"),
     [
@@ -2078,10 +2090,17 @@ def test_rq1_controls_keep_student_coordinates_and_shuffle_deepmath_by_rank(tmp_
         return scores, f"{pair}_{side}"
 
     monkeypatch.setattr(training, "score_teacher_route", score_route)
-    for arm in ("E2", "QUESTA_HALF_REWARD", "QUESTA_DEEPMATH", "QUESTA_DEEPMATH_SHUFFLED"):
+    for arm in (
+        "E2", "QUESTA_HALF_REWARD", "QUESTA_DEEPMATH", "QUESTA_DEEPMATH_SHUFFLED", "QUESTA_DEEPMATH_CONTROLLED_KL",
+    ):
         config = configuration.default_training_config(
             "models", arm=arm, student_path="student", dataset="train", prompts=2, responses=1,
         )
+        if arm == "QUESTA_DEEPMATH_CONTROLLED_KL":
+            baseline = configuration.default_training_config(
+                "models", arm="QUESTA_DEEPMATH", student_path="student", dataset="train", prompts=2, responses=1,
+            )
+            assert config == {**baseline, "half_reward_kl_schedule": True}
         trainer = SimpleNamespace(
             actor_rollout_wg=SimpleNamespace(world_size=1),
             config=SimpleNamespace(
@@ -2101,7 +2120,7 @@ def test_rq1_controls_keep_student_coordinates_and_shuffle_deepmath_by_rank(tmp_
                 expected = questa
             elif arm == "QUESTA_HALF_REWARD":
                 expected = 0.5 * questa
-            elif arm == "QUESTA_DEEPMATH":
+            elif arm in {"QUESTA_DEEPMATH", "QUESTA_DEEPMATH_CONTROLLED_KL"}:
                 expected = 0.5 * questa + 0.5 * deepmath
             else:
                 shuffled = 2 * result["delta_log_ratio"][mask] - questa
@@ -2146,13 +2165,20 @@ def test_rq1_shuffle_with_one_valid_state_preserves_reward():
     torch.testing.assert_close(result, rewards)
 
 
-@pytest.mark.parametrize("component", ["parallel", "orthogonal"])
-def test_questa_deepmath_raw_projection_uses_selected_component_and_common_offset(component, tmp_path, monkeypatch):
+@pytest.mark.parametrize("component,controlled_kl", [("parallel", False), ("orthogonal", False), ("orthogonal", True)])
+def test_questa_deepmath_raw_projection_uses_selected_component_and_common_offset(
+    component, controlled_kl, tmp_path, monkeypatch,
+):
     arm = f"QUESTA_DEEPMATH_{component.upper()}"
+    if controlled_kl:
+        arm += "_CONTROLLED_KL"
     settings = dict(student_path="student", dataset="train", prompts=2, responses=1)
     config = configuration.default_training_config("models", arm=arm, **settings)
     baseline = configuration.default_training_config("models", arm="QUESTA_DEEPMATH", **settings)
-    assert config == {**baseline, "full_mean_reward_projection": component}
+    expected_config = {**baseline, "full_mean_reward_projection": component}
+    if controlled_kl:
+        expected_config["half_reward_kl_schedule"] = True
+    assert config == expected_config
     trainer = SimpleNamespace(
         actor_rollout_wg=SimpleNamespace(world_size=1),
         config=SimpleNamespace(trainer=SimpleNamespace(default_local_dir=str(tmp_path))),

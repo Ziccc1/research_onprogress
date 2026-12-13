@@ -28,7 +28,7 @@ def require_dense_rollout(correction):
         raise ValueError("Dense Direct-OPD requires original logprobs and response mask without rollout correction")
 
 
-def require_baseline_runtime(config, *, formal=False):
+def require_baseline_runtime(config, *, formal=False, controlled_kl=False):
     rollout = config.actor_rollout_ref.rollout
     if rollout.get("teacher_temperature", 1.0) != 1.0:
         raise ValueError("Student-vocabulary Teacher scoring requires teacher_temperature=1.0")
@@ -45,8 +45,13 @@ def require_baseline_runtime(config, *, formal=False):
     reward_key = "delta_opd/weighted_reward_mean"
     if actor.get("adaptive_kl_loss_reward_key", reward_key) != reward_key:
         raise ValueError("Direct-OPD Adaptive KL must consume the signed weighted reward mean")
-    if formal and (not actor.get("use_kl_loss", False) or not actor.get("adaptive_kl_loss_coef", False)):
-        raise ValueError("Formal Direct-OPD requires Initial Student KL and Adaptive KL")
+    if formal:
+        use_kl_loss = actor.get("use_kl_loss", False)
+        adaptive_kl = actor.get("adaptive_kl_loss_coef", False)
+        if controlled_kl and (not use_kl_loss or adaptive_kl):
+            raise ValueError("Controlled Direct-OPD requires Initial Student KL with Adaptive KL disabled")
+        if not controlled_kl and (not use_kl_loss or not adaptive_kl):
+            raise ValueError("Formal Direct-OPD requires Initial Student KL and Adaptive KL")
     if config.data.get("shuffle", False) and type(config.data.get("seed")) is not int:
         raise ValueError("Direct-OPD needs an explicit data seed when shuffling")
     if (config.data.get("sampler") or {}).get("class_path") or (config.data.get("datagen") or {}).get("path"):

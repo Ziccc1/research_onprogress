@@ -29,7 +29,9 @@ RQ1_REWARD_CONTROLS = {"QUESTA_HALF_REWARD": "half", "QUESTA_DEEPMATH_SHUFFLED":
 QUESTA_DEEPMATH_PROJECTIONS = {
     "QUESTA_DEEPMATH_PARALLEL": "parallel",
     "QUESTA_DEEPMATH_ORTHOGONAL": "orthogonal",
+    "QUESTA_DEEPMATH_ORTHOGONAL_CONTROLLED_KL": "orthogonal",
 }
+CONTROLLED_KL_ARMS = {"QUESTA_DEEPMATH_CONTROLLED_KL", "QUESTA_DEEPMATH_ORTHOGONAL_CONTROLLED_KL"}
 DEFAULT_TRAINING_PAIRS = TRAINING_PAIRS | {
     "E4": ("1", "2", "3"),
     "E5": ("1", "2", "3", "4"),
@@ -48,7 +50,7 @@ DEFAULT_TRAINING_PAIRS = TRAINING_PAIRS | {
     "DEEPSCALER_DEEPMATH": ("3", "4"),
 } | dict.fromkeys(CENTERED_COSINE_THRESHOLDS, TRAINING_PAIRS["E3"]) | dict.fromkeys(
     EIR_THREE_TEACHER_MODES | WEAK_TO_STRONG_AGGREGATIONS, EIR_THREE_TEACHERS,
-) | dict.fromkeys(QUESTA_DEEPMATH_PROJECTIONS, ("2", "4"))
+) | dict.fromkeys(QUESTA_DEEPMATH_PROJECTIONS.keys() | CONTROLLED_KL_ARMS, ("2", "4"))
 SEQUENTIAL_PAIR_ORDERS = {"JUSTRL_THEN_QUESTA": (1, 2), "QUESTA_THEN_JUSTRL": (2, 1)}
 S2D_DIRECT_IDS = "s2d-direct-ids-v1"
 
@@ -142,6 +144,8 @@ def default_training_config(
         config["rq1_reward_control"] = RQ1_REWARD_CONTROLS[arm]
     if arm in QUESTA_DEEPMATH_PROJECTIONS:
         config["full_mean_reward_projection"] = QUESTA_DEEPMATH_PROJECTIONS[arm]
+    if arm in CONTROLLED_KL_ARMS:
+        config["half_reward_kl_schedule"] = True
     return config
 
 

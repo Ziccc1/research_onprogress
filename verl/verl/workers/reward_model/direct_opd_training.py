@@ -368,6 +368,7 @@ class DenseTraining:
         arm = getattr(trainer.config, "direct_opd_training_arm", None)
         self.rq1_diagnostics = config.get("contract") == S2D_DIRECT_IDS and (
             self.rq1_reward_control is not None or self.reward_projection is not None
+            or config.get("half_reward_kl_schedule", False)
             or arm in {"E2", "QUESTA_DEEPMATH"}
         )
         self.weak_to_strong_aggregation = config.get("weak_to_strong_aggregation")

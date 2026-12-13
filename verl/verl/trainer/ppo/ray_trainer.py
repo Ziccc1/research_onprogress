@@ -44,7 +44,7 @@ from verl.single_controller.ray.base import create_colocated_worker_cls
 from verl.trainer.config import AlgoConfig
 from verl.trainer.ppo import core_algos
 from verl.trainer.ppo.core_algos import AdvantageEstimator, agg_loss
-from verl.trainer.ppo.kl_controller import update_kl_loss_coef_from_reward
+from verl.trainer.ppo.kl_controller import half_reward_kl_loss_coef, update_kl_loss_coef_from_reward
 from verl.trainer.ppo.metric_utils import (
     compute_data_metrics,
     compute_throughout_metrics,
@@ -794,7 +794,11 @@ class RayPPOTrainer:
             if schedule is not None and self.config.trainer.total_training_steps != schedule[-1][0]:
                 raise ValueError(f"Sequential Direct-OPD requires {schedule[-1][0]} training steps")
             require_dense_rollout(self.config.algorithm.get("rollout_correction"))
-            require_baseline_runtime(self.config, formal=True)
+            require_baseline_runtime(
+                self.config,
+                formal=True,
+                controlled_kl=self.direct_opd_arm_config.get("half_reward_kl_schedule", False),
+            )
             if (
                 Path(student_path).resolve() != Path(self.direct_opd_arm_config["student"]["model"]).resolve()
                 or [Path(path).resolve() for path in datasets] != [Path(self.direct_opd_arm_config["dataset"]).resolve()]
@@ -3347,7 +3351,10 @@ class RayPPOTrainer:
                                     ).item()
                                     batch.batch.pop("ta_disagreement")
                                     batch.batch.pop("ta_compatibility")
-                            if actor_config.get("use_kl_loss", False) and actor_config.get(
+                            if (self.direct_opd_arm_config or {}).get("half_reward_kl_schedule", False):
+                                step_kl_coef = half_reward_kl_loss_coef(self.global_steps)
+                                metrics["actor/controlled_kl_coef"] = step_kl_coef
+                            elif actor_config.get("use_kl_loss", False) and actor_config.get(
                                 "adaptive_kl_loss_coef", False
                             ):
                                 reward_key = actor_config.get(
