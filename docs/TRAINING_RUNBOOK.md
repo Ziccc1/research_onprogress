@@ -216,4 +216,27 @@ python scripts/benchmark_direct_opd.py --arm E3 --tokens 8192 --variant all --or
 
 `--dry-run` 输出两侧参数。默认 `--variant shared-inline` 按相同 32K/32 抽、同等 save/test 计划依次跑完整两侧；只改变 Teacher 的 forward token budget 和每 rank 的 RPC 序列数，不能区分两项的各自贡献。用 `job_wall_s` 比较，不把训练中提前移走的验证当作收益。6 步为入口冒烟，不代表 300 步；正式比较可显式传 `--steps 300` 并核对双方均交付完整 15 个点、相同请求数与质量。
 
-可用 `--variant teacher`、`teacher-bf16`、`transport` 或 `resident` 拆分变量。用 `--variant offline` 对照一次末步内联验证的训练墙钟，同时在独立评测节点记录评测耗时。如果一侧 OOM，脚本会保留退出码与已完成的步，继续运行另一侧。结果表默认跳过第 1 步，报告子阶段中位数、每卡端到端 token/s、vLLM length 截断率、分阶段 allocator 最大值以及全进程 500ms NVML 采样峰值。NVML 峰值包含模型初始化、checkpoint 和 vLLM 独立分配器的显存。当前分支完成 CPU 和入口演练，H200 吞吐、峰值显存与 8K 稳定运行待实测。
+可用 `--variant teacher`、`teacher-bf16`、`transport` 或 `resident` 拆分变量。用 `--variant offline` 对照一次末步内联验证的训练墙钟，同时在独立评测节点记录评测耗时。如果一侧 OOM，脚本会保留退出码与已完成的步，继续运行另一侧。结果表默认跳过第 1 步，报告子阶段中位数、每卡端到端 token/s、vLLM length 截断率、分阶段 allocator 最大值以及全进程 500ms NVML 采样峰值。NVML 峰值包含模型初始化、checkpoint 和 vLLM 独立分配器的显存。
+
+### 单机 8×H200 默认高速路径与实测
+
+`scripts/Multi-Direct-OPD.sh` 与 `scripts/train_s2d_opd.sh` 已默认开启以下单机 8×H200 无损/近无损系统优化（均可通过环境变量覆盖关闭）：
+
+- **Teacher Fast Path**：`OPD_TEACHER_UNSHARDED=True`（每卡常驻完整 1.5B BF16 Teacher，跳过 FSDP AllGather 并启用动态 token-budget 变长组批）、`OPD_TEACHER_CONCURRENT_RPC=True`（唯一 route 并发派发）、`OPD_TEACHER_RESPONSE_PROJECTION=True`、`OPD_TEACHER_REUSE_INPUTS=True`、`OPD_TEACHER_LOGIT_CHUNK_SIZE=2048`、`OPD_TEACHER_FORWARD_TOKEN_BUDGET=65536`、`TEACHER_MODEL_DTYPE=bf16`。
+- **Actor / Ref / Rollout 常驻与编译**：`REF_MODEL_DTYPE=bf16`、`REF_PARAM_OFFLOAD=False`、`ENABLE_ACTIVATION_OFFLOAD=False`、`OPD_ROLLOUT_BF16_SYNC=True`、`FREE_CACHE_ENGINE=False`（跳过无释放场景的 `aggressive_empty_cache`）、`VLLM_USE_INDUCTOR=True`、`VLLM_CUDAGRAPH_MODE=FULL_AND_PIECEWISE`、`MAX_NUM_SEQS=64`。`MAX_MODEL_LEN <= 5120` 时默认 `ENABLE_GRADIENT_CHECKPOINTING=False`，长上下文（`> 5120`）默认 `True`；`TEST_FREQ=0` 且无验证时自动收紧 `MAX_MODEL_LEN` 并使用 `GPU_MEMORY_UTILIZATION=0.35`，开启 32K 内联验证时自动使用 `0.48`。
+- **CPU 与 Checkpoint 流水线**：`sequence_inputs` 向量化、Teacher/Actor 分片 SHA-256 与 checkpoint manifest 校验多线程并发（`OPD_FAST_MANIFEST_HASH=1`）、`NaiveRewardManager` `batch_decode` + 持久化 `fork` 进程池并行判题（`OPD_FAST_REWARD_MANAGER=1`）并与 `direct_opd_student_log_prob` / `direct_opd_score` 异步重叠。
+
+8×H200（141 GiB）实测对照（Arm `E3`）：
+
+| 场景 | 指标 | Pre-PR#4 | PR#4 (`main`) | 本 PR 默认高速路径 |
+|---|---|---:|---:|---:|
+| **2K 训练** (`TEST_FREQ=0`, 5 steps) | `timing_s/step` | 58.66s | 48.06s | **36.13s** (**-38.4%** vs Pre-PR#4) |
+| **2K 训练** | `direct_opd_score` | 18.52s | 12.36s | **9.28s** (**2.0×**) |
+| **2K 训练** | `update_actor` | 12.69s | 12.82s | **7.55s** (**-41.1%**) |
+| **2K 训练** | `save_checkpoint` | — | 25.13s | **6.22s** (**4.0×**) |
+| **2K 训练** | `wall_tokens_per_s_per_gpu` | 2267.6 | 2750.9 | **3649.5** (**+60.9%**) |
+| **4K 训练** (`TEST_FREQ=0`, 4 steps) | `timing_s/step` | — | 107.59s | **75.85s** (**-29.5%**) |
+| **8K 训练** (`TEST_FREQ=0`, 4 steps) | `timing_s/step` | — | 187.00s | **161.31s**（关闭 GC 为 **159.87s**） |
+| **32K×32 内联验证 + Save** (step 1) | `timing_s/step` | — | 63.19s | **38.24s** (**-39.5%**) |
+| **32K×32 内联验证 + Save** (step 1) | `save_checkpoint` | — | 25.24s | **7.06s** (**3.58×**) |
+| **32K×32 内联验证 + Save** (step 1) | `val/aime24_aime25/avg@32` | — | 0.4208 | **0.4339** (`0` NaN/Inf, `0` failed) |

@@ -117,7 +117,7 @@ def default_training_config(
         "teacher_micro_batch_size": 1,
         "teacher_rpc_sequences_per_rank": 64,
         "teacher_forward_token_budget": 32768,
-        "teacher_logit_chunk_size": 64,
+        "teacher_logit_chunk_size": 2048,
     }
     if arm == "SOFT_TOKENWISE_EIR":
         if type(soft_pair_tau) not in (int, float) or not math.isfinite(soft_pair_tau) or soft_pair_tau <= 0:
@@ -157,7 +157,7 @@ def configure_teacher_runtime(registered, config, *, max_trajectory):
             raise ValueError(f"Require a positive integer for {name}")
         registered[name] = value
 
-    for key in ("response_projection", "resident", "reuse_inputs"):
+    for key in ("response_projection", "resident", "reuse_inputs", "unsharded", "concurrent_rpc"):
         if config.get(f"opd_teacher_{key}", False):
             registered[f"teacher_{key}"] = True
 

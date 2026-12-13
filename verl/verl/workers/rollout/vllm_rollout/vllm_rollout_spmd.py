@@ -261,12 +261,28 @@ class vLLMRollout(BaseRollout):
 
         # copy it to avoid secretly modifying the engine config
         engine_kwargs = config.get("engine_kwargs", {}).get("vllm", {}) or {}
+        from omegaconf import OmegaConf
+
+        if OmegaConf.is_config(engine_kwargs):
+            engine_kwargs = OmegaConf.to_container(engine_kwargs, resolve=True) or {}
 
         # For each vLLM engine parameter,
         # - `None` means not setting it, so we pop it, and leave it to vLLM default value
         #    (which can vary across different vLLM versions);
         # - Otherwise it's the desired value we want to explicitly set.
         engine_kwargs = {key: val for key, val in engine_kwargs.items() if val is not None}
+        if isinstance(engine_kwargs.get("speculative_config"), str):
+            raw_spec = engine_kwargs["speculative_config"].strip()
+            if raw_spec:
+                import json
+
+                engine_kwargs["speculative_config"] = json.loads(raw_spec)
+            else:
+                engine_kwargs.pop("speculative_config", None)
+        if "speculative_config" not in engine_kwargs and os.environ.get("VLLM_SPECULATIVE_JSON", "").strip():
+            import json
+
+            engine_kwargs["speculative_config"] = json.loads(os.environ["VLLM_SPECULATIVE_JSON"])
         if config.get("limit_images", None):  # support for multi-image data
             engine_kwargs["limit_mm_per_prompt"] = {"image": config.get("limit_images")}
 

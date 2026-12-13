@@ -1295,7 +1295,7 @@ class RayPPOTrainer:
             # Store original inputs
             input_ids = test_batch.batch["input_ids"]
             # TODO: Can we keep special tokens except for padding tokens?
-            input_texts = [self.tokenizer.decode(ids, skip_special_tokens=True) for ids in input_ids]
+            input_texts = self.tokenizer.batch_decode(input_ids, skip_special_tokens=True)
             if direct_opd_validation:
                 sources = test_batch.non_tensor_batch.get("data_source", ["unknown"] * len(input_texts))
                 for source, messages in zip(sources, test_batch.non_tensor_batch["raw_prompt"], strict=True):
@@ -1344,7 +1344,7 @@ class RayPPOTrainer:
 
             # Store generated outputs
             output_ids = test_output_gen_batch.batch["responses"]
-            output_texts = [self.tokenizer.decode(ids, skip_special_tokens=True) for ids in output_ids]
+            output_texts = self.tokenizer.batch_decode(output_ids, skip_special_tokens=True)
             sample_outputs.extend(output_texts)
 
             test_batch = test_batch.union(test_output_gen_batch)
@@ -1534,6 +1534,9 @@ class RayPPOTrainer:
                         if self.direct_opd_arm_config.get("teacher_response_projection", False):
                             cfg.opd_response_projection = True
                         if self.direct_opd_arm_config.get("teacher_resident", False):
+                            cfg.opd_resident = True
+                        if self.direct_opd_arm_config.get("teacher_unsharded", False):
+                            cfg.opd_unsharded = True
                             cfg.opd_resident = True
                     self.resource_pool_to_cls[resource_pool][worker_role(pair, side)] = RayClassWithInitArgs(
                         self.role_worker_mapping[Role.RewardModel], config=cfg,
@@ -2026,12 +2029,34 @@ class RayPPOTrainer:
                     # but might affect the loss calculation (due to the change of mini-batching).
                     if self.config.trainer.balance_batch:
                         self._balance_batch(batch, metrics=metrics)
+                    elif self.config.trainer.get("opd_stripe_rollout", False):
+                        world_size = self.actor_rollout_wg.world_size
+                        batch_size = len(batch)
+                        if world_size > 1 and batch_size % world_size == 0:
+                            per_rank = batch_size // world_size
+                            perm = [r + j * world_size for r in range(world_size) for j in range(per_rank)]
+                            batch.reorder(torch.tensor(perm, dtype=torch.long))
 
                     # compute global_valid tokens
                     batch.meta_info["global_token_num"] = torch.sum(batch.batch["attention_mask"], dim=-1).tolist()
 
+                    reward_future_local = None
+                    reward_pool = None
+                    if (
+                        self.direct_opd_training is not None
+                        and not self.use_rm
+                        and not self.config.reward_model.launch_reward_fn_async
+                        and self.reward_fn is not None
+                    ):
+                        from concurrent.futures import ThreadPoolExecutor
+
+                        reward_pool = ThreadPoolExecutor(max_workers=1)
+                        reward_future_local = reward_pool.submit(compute_reward, batch, self.reward_fn)
+
                     if self.direct_opd_training is not None:
                         if not self.direct_opd_training.can_score(batch):
+                            if reward_pool is not None:
+                                reward_pool.shutdown(wait=False)
                             print(f"Next Dense batch exceeds token cap at {self.direct_opd_training.committed_tokens}")
                             return
                         with marked_timer("direct_opd_student_log_prob", timing_raw):
@@ -2338,7 +2363,12 @@ class RayPPOTrainer:
                              batch.batch.pop("overlap_counts")
 
 
-                        if self.config.reward_model.launch_reward_fn_async:
+                        if reward_future_local is not None:
+                            reward_tensor, reward_extra_infos_dict = reward_future_local.result()
+                            reward_pool.shutdown(wait=False)
+                            if "format_mask" in reward_extra_infos_dict.keys():
+                                batch.batch["format_mask"] = reward_extra_infos_dict["format_mask"]
+                        elif self.config.reward_model.launch_reward_fn_async:
                             future_reward = compute_reward_async.remote(
                                 data=batch, config=self.config, tokenizer=self.tokenizer
                             )

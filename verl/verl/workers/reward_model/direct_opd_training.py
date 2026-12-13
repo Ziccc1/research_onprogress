@@ -664,19 +664,38 @@ class DenseTraining:
         routes = teacher_score_routes(self.config)
         route_digests = {}
         receipts, shifts = [], {}
+        unique_routes = list(dict.fromkeys(routes[pair, side] for pair in scored_pairs for side in ("pre", "post")))
+
+        def _score_one(route):
+            start = monotonic()
+            scorer_pair, scorer_side = route
+            snapshot = self.config["pairs"][str(scorer_pair)][scorer_side]
+            local_perf = {} if self.measure else None
+            _, digest = score_teacher_route(
+                inputs, rollout, groups[worker_role(*route)], pair=scorer_pair, side=scorer_side,
+                revision=snapshot["revision"], config=self.config, report=report, transport=ray,
+                perf=local_perf, prepared=prepared,
+            )
+            return route, digest, f"pair{scorer_pair}_{scorer_side}", monotonic() - start, local_perf
+
+        if self.config.get("teacher_concurrent_rpc", False) and len(unique_routes) > 1:
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor(max_workers=min(len(unique_routes), 4)) as pool:
+                route_results = list(pool.map(_score_one, unique_routes))
+        else:
+            route_results = [_score_one(route) for route in unique_routes]
+
+        for route, digest, key, elapsed, local_perf in route_results:
+            route_digests[route] = digest
+            rpc_seconds[key] = elapsed
+            if local_perf:
+                for pkey, pvalue in local_perf.items():
+                    self.research_metrics[pkey] = max(self.research_metrics.get(pkey, 0.0), pvalue)
+
         for pair in scored_pairs:
             for side in ("pre", "post"):
                 route = routes[pair, side]
-                if route not in route_digests:
-                    start = monotonic()
-                    scorer_pair, scorer_side = route
-                    snapshot = self.config["pairs"][str(scorer_pair)][scorer_side]
-                    _, route_digests[route] = score_teacher_route(
-                        inputs, rollout, groups[worker_role(*route)], pair=scorer_pair, side=scorer_side,
-                        revision=snapshot["revision"], config=self.config, report=report, transport=ray,
-                        perf=self.research_metrics if self.measure else None, prepared=prepared,
-                    )
-                    rpc_seconds[f"pair{scorer_pair}_{scorer_side}"] = monotonic() - start
                 # Each logical side keeps a receipt, even when it shares the verified score tensor.
                 report[pair, side] = report[route]
                 receipts.append((worker_role(pair, side), route_digests[route]))
@@ -713,7 +732,14 @@ class DenseTraining:
                 raise ValueError("Actor inputs, candidate order, mask, or rewards differ from the scored payload")
             if len(batch) % self.actor.world_size:
                 raise ValueError("Cannot partition Dense payload evenly across the Actor ranks")
-            payloads = tuple(actor_payload_digest(shard) for shard in batch.chunk(self.actor.world_size))
+            actor_shards = batch.chunk(self.actor.world_size)
+            if len(actor_shards) > 1:
+                from concurrent.futures import ThreadPoolExecutor
+
+                with ThreadPoolExecutor(max_workers=min(8, len(actor_shards))) as pool:
+                    payloads = tuple(pool.map(actor_payload_digest, actor_shards))
+            else:
+                payloads = tuple(actor_payload_digest(shard) for shard in actor_shards)
             self.research_metrics["timing_s/direct_opd_update_digest"] = monotonic() - started
             started = monotonic()
             votes = tuple(wait(self.actor.prepare_dense_update(*token, payloads), deadline))

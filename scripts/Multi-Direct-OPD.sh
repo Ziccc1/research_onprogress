@@ -73,5 +73,6 @@ export EXPERIMENT_NAME="${EXPERIMENT_NAME:-$default_experiment_name}"
 export JS_TOKEN_FILTER_ENABLED=False TOKEN_SELECTION_SCORE=divergence TOP_K_STRATEGY=only_stu LOG_PROB_TOP_K=16
 export REWARD_WEIGHT_MODE=student_p ADV_ESTIMATOR=token_reward_direct LOSS_AGG_MODE=token-mean
 export REWARD_MODEL_ENABLE=True TEACHER_REF_REWARD_MODEL_ENABLE=False VAL_ONLY=False VAL_BEFORE_TRAIN=False
+export OPD_LONG_CONTEXT="${OPD_LONG_CONTEXT:-True}"
 export LOGGER=${LOGGER:-"['console', 'wandb']"} MANAGE_RAY=${MANAGE_RAY:-False}
 exec bash "$repo/scripts/train_s2d_opd.sh"

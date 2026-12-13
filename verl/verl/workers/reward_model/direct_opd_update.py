@@ -371,7 +371,14 @@ def _publish_checkpoint(root, committed_step, expected_files, *, config_digest, 
     path = root / CHECKPOINT_MANIFEST
     if path.exists():
         raise FileExistsError(path)
-    checksums = {name: _sha256_file(_shard_path(root, name)) for name in expected_files}
+    if len(expected_files) > 1 and os.environ.get("OPD_FAST_MANIFEST_HASH", "1") != "0":
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=min(8, len(expected_files))) as pool:
+            hashes = list(pool.map(lambda name: _sha256_file(_shard_path(root, name)), expected_files))
+        checksums = dict(zip(expected_files, hashes, strict=True))
+    else:
+        checksums = {name: _sha256_file(_shard_path(root, name)) for name in expected_files}
     payload = {
         "update_id": update_id,
         "update_digest": update_digest,
@@ -400,11 +407,29 @@ def verify_checkpoint_manifest(root: Path, expected_files: tuple[str, ...], *, c
         or set(payload["sha256"]) != set(expected_files)
     ):
         raise RecoveryRequired("Configuration or expected checkpoint files differ")
-    for name, expected in payload["sha256"].items():
+    items = list(payload["sha256"].items())
+
+    def _check_shard(item):
+        name, expected = item
         try:
             actual = _sha256_file(_shard_path(root, name))
         except FileNotFoundError as exc:
-            raise RecoveryRequired(f"Missing checkpoint shard: {name}") from exc
+            return f"missing:{name}", exc
         if actual != expected:
+            return f"corrupt:{name}", None
+        return None, None
+
+    if len(items) > 1 and os.environ.get("OPD_FAST_MANIFEST_HASH", "1") != "0":
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=min(8, len(items))) as pool:
+            results = list(pool.map(_check_shard, items))
+    else:
+        results = [_check_shard(item) for item in items]
+    for err, exc in results:
+        if err is not None:
+            kind, name = err.split(":", 1)
+            if kind == "missing":
+                raise RecoveryRequired(f"Missing checkpoint shard: {name}") from exc
             raise RecoveryRequired(f"Corrupt checkpoint shard: {name}")
     return payload
