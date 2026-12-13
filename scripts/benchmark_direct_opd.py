@@ -29,7 +29,7 @@ REPO = Path(__file__).resolve().parents[1]
 TEACHER = {
     "OPD_TEACHER_RESPONSE_PROJECTION": "True",
     "OPD_TEACHER_RESIDENT": "True",
-    "OPD_TEACHER_RPC_SEQUENCES_PER_RANK": "16",
+    "OPD_TEACHER_RPC_SEQUENCES_PER_RANK": "64",
 }
 TRANSPORT = {
     "CALCULATE_ROLLOUT_LOG_PROBS": "False",
@@ -59,8 +59,10 @@ def cases(args):
         "PPO_MAX_TOKEN_LEN_PER_GPU": str(max(4096, context)),
         "REF_LOG_PROB_MAX_TOKEN_LEN_PER_GPU": str(max(16384, context)),
         "ROLLOUT_LOG_PROB_MAX_TOKEN_LEN_PER_GPU": str(max(16384, context)),
+        "CALCULATE_ROLLOUT_LOG_PROBS": "True",
         "OPD_TEACHER_MAX_INPUT_TOKENS": str(max(8192, context)),
         "OPD_TEACHER_FORWARD_TOKEN_BUDGET": str(max(8192, context)),
+        "OPD_TEACHER_RPC_SEQUENCES_PER_RANK": "8",
         "TOTAL_TRAINING_STEPS": str(args.steps),
         "TEST_FREQ": str(args.steps if args.variant == "offline" else 0),
         "SAVE_FREQ": str(args.steps),
@@ -85,7 +87,7 @@ def cases(args):
             VAL_AT_END="True",
             VAL_N="32",
             OPD_OFFLINE_VALIDATION="False",
-            OPD_TEACHER_RPC_SEQUENCES_PER_RANK="8",
+            CALCULATE_ROLLOUT_LOG_PROBS="False",
         )
     candidate = baseline.copy()
     if args.variant == "shared-inline":
@@ -95,8 +97,7 @@ def cases(args):
         )
     if args.variant in {"all", "teacher", "teacher-bf16"}:
         candidate.update(TEACHER)
-        if args.tokens < 8192:
-            candidate["OPD_TEACHER_FORWARD_TOKEN_BUDGET"] = "16384"
+        candidate["OPD_TEACHER_FORWARD_TOKEN_BUDGET"] = str(max(32768, context))
     if args.variant == "teacher-bf16":
         baseline = candidate.copy()
         candidate["TEACHER_MODEL_DTYPE"] = "bf16"
@@ -153,7 +154,9 @@ def summarize(log_path, gpu_path, warmup):
 def run_case(arm, output, settings, warmup):
     output.mkdir()
     env = {
-        key: value for key, value in os.environ.items() if not key.startswith("OPD_")
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("OPD_", "DIRECT_OPD_"))
     }
     for key in (
         "DIRECT_OPD_PRINT_SETTINGS",

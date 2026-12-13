@@ -13,6 +13,7 @@
 # limitations under the License.
 
 
+import copy
 import importlib.util
 from pathlib import Path
 from types import SimpleNamespace
@@ -171,7 +172,9 @@ def test_teacher_projection_matches_full_forward_and_preserves_advantages(candid
         torch.testing.assert_close(new, old, atol=2e-6, rtol=0)
         print(f"teacher / token_reward_direct advantage max_abs={(new - old).abs().max().item():.8g}")
 
-    bf16_post, _ = score_pair(teacher.to(torch.bfloat16), 12, True)
+    bf16_teacher = copy.deepcopy(teacher).to(torch.bfloat16)
+    head.install_response_projection(bf16_teacher)
+    bf16_post, _ = score_pair(bf16_teacher, 12, True)
     torch.testing.assert_close(bf16_post[valid], optimized_post[valid], atol=0.015, rtol=0)
     print(f"teacher bf16 CPU max_abs={(bf16_post - optimized_post).abs().max().item():.8g}")
 

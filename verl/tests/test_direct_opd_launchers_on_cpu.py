@@ -76,6 +76,33 @@ def test_benchmark_launches_matched_isolated_configurations(tokens, tmp_path):
         assert f"actor_rollout_ref.rollout.max_model_len={tokens + 1024 if side == 'after' else 33792}" in output
 
 
+@pytest.mark.parametrize("tokens", [2048, 4096, 8192])
+@pytest.mark.parametrize(
+    "variant, after_rpc_sequences, after_rollout_log_probs",
+    [("teacher", "64", "True"), ("transport", "8", "False"), ("all", "64", "False")],
+)
+def test_benchmark_dry_run_settings(tokens, variant, after_rpc_sequences, after_rollout_log_probs):
+    dry = subprocess.check_output(
+        [
+            sys.executable,
+            str(REPO / "scripts/benchmark_direct_opd.py"),
+            "--variant",
+            variant,
+            "--tokens",
+            str(tokens),
+            "--dry-run",
+        ]
+    )
+    options = json.loads(dry)
+    before, after = options["before"], options["after"]
+    assert before["OPD_TEACHER_RPC_SEQUENCES_PER_RANK"] == "8"
+    assert before["CALCULATE_ROLLOUT_LOG_PROBS"] == "True"
+    assert after["OPD_TEACHER_RPC_SEQUENCES_PER_RANK"] == after_rpc_sequences
+    assert after["CALCULATE_ROLLOUT_LOG_PROBS"] == after_rollout_log_probs
+    if variant in {"teacher", "all"}:
+        assert after["OPD_TEACHER_FORWARD_TOKEN_BUDGET"] == str(max(32768, tokens + 1024))
+
+
 def test_offline_evaluation_verifies_and_retries(tmp_path, monkeypatch):
     evaluator = load("eval_opd_checkpoints")
     source = tmp_path / "global_step_20"
