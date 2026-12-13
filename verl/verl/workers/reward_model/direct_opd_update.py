@@ -95,7 +95,7 @@ def dense_payload_digest(batch, fields=(*SCORED_PAYLOAD_FIELDS, "advantages", "r
     for name in fields:
         tensor = batch[name].detach().cpu().contiguous()
         digest.update(json.dumps((name, str(tensor.dtype), list(tensor.shape))).encode())
-        digest.update(tensor.view(torch.uint8).numpy().tobytes())
+        digest.update(memoryview(tensor.view(torch.uint8).numpy()))
     return digest.hexdigest()
 
 

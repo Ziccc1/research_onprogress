@@ -19,6 +19,7 @@ import datetime
 import json
 import logging
 import os
+import time
 import warnings
 from dataclasses import asdict
 from typing import Any, Optional
@@ -84,7 +85,7 @@ from verl.utils.import_utils import import_external_libs
 from verl.utils.memory_utils import aggressive_empty_cache
 from verl.utils.model import compute_position_id_with_mask, convert_weight_keys
 from verl.utils.profiler import DistProfiler, DistProfilerExtension, ProfilerConfig, log_gpu_memory_usage, simple_timer
-from verl.utils.profiler.performance import reduce_timing, topk_reduce_ratio_min_max
+from verl.utils.profiler.performance import cuda_phase_memory, reduce_timing, topk_reduce_ratio_min_max
 from verl.utils.py_functional import convert_to_regular_types
 from verl.utils.ray_utils import get_event_loop
 from verl.workers.config import FSDPCriticConfig, FSDPEngineConfig, HFModelConfig, RolloutConfig
@@ -175,6 +176,22 @@ def _verified_model_load_stage(action):
     if error is not None:
         raise error
     return result
+
+
+def _materialize_rollout_weight(name, param, device, bf16_sync):
+    if not isinstance(param, DTensor):
+        return param
+    # The dense vLLM model loads these matrices into BF16 parameters. Keep
+    # small norms and buffers in their original dtype.
+    matrix_names = {
+        "embed_tokens", "lm_head", "q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj",
+    }
+    parts = name.rsplit(".", 2)
+    if bf16_sync and param.is_floating_point() and len(parts) >= 2 and parts[-1] == "weight" and parts[-2] in matrix_names:
+        param = param.to(device=device, dtype=torch.bfloat16, non_blocking=True)
+    else:
+        param = param.to(device=device, non_blocking=True)
+    return param.full_tensor()
 
 
 class ActorRolloutRefWorker(Worker, DistProfilerExtension):
@@ -473,6 +490,17 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 fused_kernels_backend=fused_kernels_backend,
             )
 
+            if self.config.get("opd_head_chunk_rows", 0):
+                from verl.models.transformers.direct_opd import install_response_projection
+
+                if (
+                    direct_opd_student is None or not use_remove_padding or use_fused_kernels or use_liger
+                    or self._is_lora or trust_remote_code or self.ulysses_sequence_parallel_size != 1
+                    or fsdp_config.get("wrap_policy", {}).get("min_num_params", 0)
+                ):
+                    raise ValueError("Direct-OPD chunked head needs a verified plain rmpad model with SP=1")
+                install_response_projection(actor_module)
+
             # some parameters may not in torch_dtype. TODO(zhangchi.usc1992) remove this after we switch to fsdp2
             actor_module.to(torch_dtype)
 
@@ -720,15 +748,18 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             loop = get_event_loop()
             loop.run_until_complete(self.trainer_mode())
 
-    async def rollout_mode(self):
+    async def rollout_mode(self, timing=None):
         """Context switch hybridengine to rollout mode."""
-        aggressive_empty_cache(force_sync=True)
+        timing = {} if timing is None else timing
+        with simple_timer("rollout_sync_initial_cache", timing):
+            aggressive_empty_cache(force_sync=True)
 
         log_gpu_memory_usage("Before load_fsdp_model_to_gpu", logger=logger)
         if self._is_offload_param:
             load_fsdp_model_to_gpu(self.actor_module_fsdp)
         log_gpu_memory_usage("After load_fsdp_model_to_gpu", logger=logger)
 
+        timing_start = time.perf_counter()
         peft_config = None
         peft_model = getattr(self.actor_module_fsdp, "_fsdp_wrapped_module", self.actor_module_fsdp)
         if hasattr(peft_model, "peft_config"):  # LoRA
@@ -769,19 +800,30 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
         set_expandable_segments(False)
 
+        bf16_sync = self.config.get("opd_rollout_bf16_sync", False)
+        if bf16_sync and (
+            peft_config is not None or self.config.rollout.name != "vllm"
+            or self.config.rollout.mode != "sync" or self.config.rollout.dtype not in ("bfloat16", "bf16")
+            or self.actor_module_fsdp.config.model_type not in {"qwen2", "qwen3", "llama"}
+            or self.config.rollout.get("quantization")
+            or (self.config.rollout.get("engine_kwargs", {}).get("vllm") or {}).get("quantization")
+        ):
+            raise ValueError("BF16 shard sync requires a plain, unquantized BF16 synchronous vLLM engine")
         if peft_config is not None and self.base_sync_done:
             per_tensor_param = params.items() if isinstance(params, dict) else params  # Fixed: handle dict case
         else:
             device = get_device_id()  # used when fsdp2 set cpu_offload_policy
             per_tensor_param = (
-                (name, param.to(device, non_blocking=True).full_tensor() if isinstance(param, DTensor) else param)
-                for name, param in params.items()
+                (name, _materialize_rollout_weight(name, param, device, bf16_sync)) for name, param in params.items()
             )
 
-        if self.config.rollout.free_cache_engine:
-            await self.rollout.resume(tags=["weights"])
+        timing["rollout_sync_export"] = time.perf_counter() - timing_start
+        with simple_timer("rollout_sync_resume_weights", timing):
+            if self.config.rollout.free_cache_engine:
+                await self.rollout.resume(tags=["weights"])
         log_gpu_memory_usage("After resume weights", logger=logger)
 
+        timing_start = time.perf_counter()
         if peft_config is not None and getattr(self.rollout, "sleep_level", None) == 2:
             per_tensor_base_params = (
                 (name, param.to(device, non_blocking=True).full_tensor() if isinstance(param, DTensor) else param)
@@ -791,11 +833,14 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             del base_model_params, per_tensor_base_params
 
         await self.rollout.update_weights(per_tensor_param, peft_config=peft_config, base_sync_done=self.base_sync_done)
+        timing["rollout_sync_update_weights"] = time.perf_counter() - timing_start
         log_gpu_memory_usage("After update_weights", logger=logger)
         del params, per_tensor_param
-        aggressive_empty_cache(force_sync=True)
-        if self.config.rollout.free_cache_engine:
-            await self.rollout.resume(tags=["kv_cache"])
+        with simple_timer("rollout_sync_final_cache", timing):
+            aggressive_empty_cache(force_sync=True)
+        with simple_timer("rollout_sync_resume_kv", timing):
+            if self.config.rollout.free_cache_engine:
+                await self.rollout.resume(tags=["kv_cache"])
         log_gpu_memory_usage("After resume kv_cache", logger=logger)
 
         self.base_sync_done = True
@@ -878,7 +923,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         if self._is_actor:
             actor_cfg = omega_conf_to_dataclass(self.config.actor)
             self.actor = DataParallelPPOActor(
-                config=actor_cfg, actor_module=self.actor_module_fsdp, actor_optimizer=self.actor_optimizer
+                config=actor_cfg, actor_module=self.actor_module_fsdp, actor_optimizer=self.actor_optimizer,
+                opd_head_chunk_rows=self.config.get("opd_head_chunk_rows", 0),
             )
 
         if self._is_rollout:
@@ -909,7 +955,10 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             with open_dict(self.config.ref):
                 self.config.ref.use_remove_padding = use_remove_padding
                 self.config.ref.use_fused_kernels = use_fused_kernels
-            self.ref_policy = DataParallelPPOActor(config=self.config.ref, actor_module=self.ref_module_fsdp)
+            self.ref_policy = DataParallelPPOActor(
+                config=self.config.ref, actor_module=self.ref_module_fsdp,
+                opd_head_chunk_rows=self.config.get("opd_head_chunk_rows", 0),
+            )
 
         if self._is_actor:
             self.flops_counter = FlopsCounter(self.actor_model_config)
@@ -945,7 +994,10 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         if self._is_offload_optimizer:
             load_fsdp_optimizer(optimizer=self.actor_optimizer, device_id=get_device_id())
 
-        with self.ulysses_sharding_manager:
+        phase_metrics = {}
+        with self.ulysses_sharding_manager, cuda_phase_memory(
+            self.config.get("opd_perf_metrics", False), phase_metrics, "actor_update"
+        ):
             # Keep on GPU to avoid expensive CPU-GPU-CPU round trip
             # data = data.to("cpu")  # data will to device with each micro batch on actor.update_policy
 
@@ -979,6 +1031,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             offload_fsdp_optimizer(optimizer=self.actor_optimizer)
             log_gpu_memory_usage("After offload actor optimizer during update_actor", logger=logger)
 
+        output.meta_info["metrics"].update(phase_metrics)
         return output
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL, blocking=False)
@@ -1068,17 +1121,26 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         }
         prompts.meta_info.update(meta_info)
 
-        timing_generate = {}
+        timing_generate, phase_metrics = {}, {}
+        measure = self.config.get("opd_perf_metrics", False)
         if self._is_actor:  # For rollout only, we do not switch context.
             loop = get_event_loop()
-            loop.run_until_complete(self.rollout_mode())
+            with simple_timer("rollout_enter", timing_generate), cuda_phase_memory(
+                measure, phase_metrics, "rollout_enter"
+            ):
+                loop.run_until_complete(self.rollout_mode(timing_generate if measure else None))
             log_gpu_memory_usage("After switch to rollout mode", logger=logger)
 
-        with simple_timer("generate_sequences", timing_generate):
+        with simple_timer("generate_sequences", timing_generate), cuda_phase_memory(
+            measure, phase_metrics, "rollout_generate"
+        ):
             output = self.rollout.generate_sequences(prompts=prompts)
 
         if self._is_actor:
-            loop.run_until_complete(self.trainer_mode())
+            with simple_timer("rollout_exit", timing_generate), cuda_phase_memory(
+                measure, phase_metrics, "rollout_exit"
+            ):
+                loop.run_until_complete(self.trainer_mode())
             log_gpu_memory_usage("After switch to trainer mode", logger=logger)
 
         # We calculate the average timing across all ranks
@@ -1095,6 +1157,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             }
         )
         output.meta_info["timing"] = timing_generate
+        if phase_metrics:
+            output.meta_info["metrics"] = phase_metrics
         output = output.to("cpu")
 
         # clear kv cache
@@ -1124,7 +1188,10 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         # data.meta_info["top_p"] = 1.0
         # print("log_prob_top_k", data.meta_info["top_k"])
         # perform recompute log_prob
-        with self.ulysses_sharding_manager:
+        phase_metrics = {}
+        with self.ulysses_sharding_manager, cuda_phase_memory(
+            self.config.get("opd_perf_metrics", False), phase_metrics, "student_log_prob"
+        ):
             with adapter_ctx:
                 output, entropys, topk_ids, topk_log_probs = self.actor.compute_log_prob(data=data, calculate_entropy=True)
             
@@ -1152,6 +1219,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             offload_fsdp_model_to_cpu(self.actor_module_fsdp)
             log_gpu_memory_usage("After offload actor model during compute_log_prob", logger=logger)
 
+        if phase_metrics:
+            output.meta_info["metrics"] = phase_metrics
         return output
 
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="actor"))
@@ -1256,7 +1325,10 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         data.meta_info["max_token_len"] = self.config.ref.log_prob_max_token_len_per_gpu
         data.meta_info["use_dynamic_bsz"] = self.config.ref.log_prob_use_dynamic_bsz
         data.meta_info["top_k"] = 0
-        with self.ulysses_sharding_manager:
+        phase_metrics = {}
+        with self.ulysses_sharding_manager, cuda_phase_memory(
+            self.config.get("opd_perf_metrics", False), phase_metrics, "reference"
+        ):
             data = data.to("cpu")  # data will to device with each micro batch on ref.compute_log_prob
             output, _, _, _ = self.ref_policy.compute_log_prob(data=data, calculate_entropy=False)
             output = DataProto.from_dict(tensors={"ref_log_prob": output})
@@ -1271,6 +1343,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             elif fsdp_version(self.ref_policy.actor_module) == 2:
                 self.ref_policy.actor_module.reshard()
 
+        if phase_metrics:
+            output.meta_info["metrics"] = phase_metrics
         return output
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
@@ -1952,6 +2026,13 @@ class RewardModelWorker(Worker, DistProfilerExtension):
                 ulysses_sp_size=self.ulysses_sequence_parallel_size,
             )
 
+            if config.get("opd_response_projection", False):
+                from verl.models.transformers.direct_opd import install_response_projection
+
+                if direct_opd_teacher is None or config.model.fsdp_config.get("wrap_policy", {}).get("min_num_params", 0):
+                    raise ValueError("Direct-OPD projection requires a verified Teacher with a root-owned head")
+                install_response_projection(reward_module)
+
             reward_module.to(model_dtype)
 
         auto_wrap_policy = get_fsdp_wrap_policy(module=reward_module, config=self.config.model.fsdp_config)
@@ -1968,19 +2049,20 @@ class RewardModelWorker(Worker, DistProfilerExtension):
                 device_id=get_device_id(),
                 sharding_strategy=sharding_strategy,  # zero3
                 sync_module_states=True,
-                cpu_offload=CPUOffload(offload_params=True),
+                cpu_offload=None if config.get("opd_resident", False) else CPUOffload(offload_params=True),
                 forward_prefetch=self.config.model.fsdp_config.forward_prefetch,
                 device_mesh=self.device_mesh,
             )
         elif config.strategy == "fsdp2":
             assert CPUOffloadPolicy is not None, "PyTorch version >= 2.4 is required for using fully_shard API (FSDP2)"
-            cpu_offload = CPUOffloadPolicy(pin_memory=True)
+            cpu_offload = None if config.get("opd_resident", False) else CPUOffloadPolicy(pin_memory=True)
             fsdp_kwargs = {
                 "mesh": fsdp_mesh,
-                "offload_policy": cpu_offload,
                 "reshard_after_forward": config.model.fsdp_config.reshard_after_forward,
                 "shard_placement_fn": get_shard_placement_fn(fsdp_size=self.device_mesh.shape[-1]),
             }
+            if cpu_offload is not None:
+                fsdp_kwargs["offload_policy"] = cpu_offload
             full_state = reward_module.state_dict()
             apply_fsdp2(reward_module, fsdp_kwargs, config.model.fsdp_config)
             fsdp2_load_full_state_dict(reward_module, full_state, fsdp_mesh, cpu_offload)
@@ -2157,7 +2239,7 @@ class RewardModelWorker(Worker, DistProfilerExtension):
         from verl.workers.reward_model.direct_opd_sequence import INPUT_FIELDS, SequenceReply, score_teacher_sequences
         from verl.workers.reward_model.direct_opd_update import dense_payload_digest
 
-        revision, token_budget, logit_chunk_size = settings
+        revision, token_budget, logit_chunk_size, *profile = settings
         model_path = Path(self.config.model.path)
         if (
             not model_path.is_dir() or model_path.name != revision
@@ -2167,12 +2249,15 @@ class RewardModelWorker(Worker, DistProfilerExtension):
             raise ValueError("Direct-OPD requires a pinned local model and plain Teacher forward")
         digest = dense_payload_digest(inputs, INPUT_FIELDS)
         self.reward_module.eval()
-        scores, failures = score_teacher_sequences(
-            self.reward_module, inputs, device=torch.device(get_device_name(), get_device_id()),
-            token_budget=token_budget, logit_chunk_size=logit_chunk_size,
-            vocab_size=self.reward_module.config.vocab_size,
-        )
-        return SequenceReply(self.rank, revision, digest, scores, failures)
+        memory = {}
+        with cuda_phase_memory(bool(profile and profile[0]), memory, "teacher"):
+            scores, failures = score_teacher_sequences(
+                self.reward_module, inputs, device=torch.device(get_device_name(), get_device_id()),
+                token_budget=token_budget, logit_chunk_size=logit_chunk_size,
+                vocab_size=self.reward_module.config.vocab_size,
+                project_response_only=self.config.get("opd_response_projection", False),
+            )
+        return SequenceReply(self.rank, revision, digest, scores, failures, memory or None)
 
 
     def _forward_micro_batch(

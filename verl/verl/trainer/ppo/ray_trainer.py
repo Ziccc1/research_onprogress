@@ -25,6 +25,7 @@ from collections import defaultdict
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pprint import pprint
+from time import perf_counter
 from typing import Optional
 
 import numpy as np
@@ -53,7 +54,14 @@ from verl.trainer.ppo.metric_utils import (
 )
 from verl.trainer.ppo.reward import compute_reward, compute_reward_async
 from verl.trainer.ppo.teachability import build_teachability_selection
-from verl.trainer.ppo.utils import Role, WorkerType, need_critic, need_reference_policy, need_reward_model
+from verl.trainer.ppo.utils import (
+    Role,
+    WorkerType,
+    need_critic,
+    need_reference_policy,
+    need_reward_model,
+    need_validation,
+)
 from verl.utils.checkpoint.checkpoint_manager import (
     find_latest_ckpt_path,
     should_save_ckpt_esi,
@@ -771,7 +779,11 @@ class RayPPOTrainer:
             from pathlib import Path
 
             from verl.workers.reward_model.direct_opd_admission import require_baseline_runtime, require_dense_rollout
-            from verl.workers.reward_model.direct_opd_config import default_training_config, read_config
+            from verl.workers.reward_model.direct_opd_config import (
+                configure_teacher_runtime,
+                default_training_config,
+                read_config,
+            )
 
             rollout = self.config.actor_rollout_ref.rollout
             actor = self.config.actor_rollout_ref.actor
@@ -788,8 +800,15 @@ class RayPPOTrainer:
                     teacher_selection_interval=self.config.get("teacher_selection_interval", 20),
                     soft_pair_tau=self.config.get("soft_pair_tau", 0.2),
                 )
+                configure_teacher_runtime(
+                    self.direct_opd_arm_config, self.config,
+                    max_trajectory=self.config.data.max_prompt_length + self.config.data.max_response_length - 1,
+                )
             else:
                 self.direct_opd_arm_config = read_config(config_path, arm=arm)
+            head_chunk_rows = self.config.actor_rollout_ref.get("opd_head_chunk_rows", 0)
+            if type(head_chunk_rows) is not int or head_chunk_rows < 0 or (head_chunk_rows and not default_model_root):
+                raise ValueError("Direct-OPD chunked head is available for the default local model contract")
             schedule = self.direct_opd_arm_config.get("pair_schedule")
             if schedule is not None and self.config.trainer.total_training_steps != schedule[-1][0]:
                 raise ValueError(f"Sequential Direct-OPD requires {schedule[-1][0]} training steps")
@@ -874,6 +893,7 @@ class RayPPOTrainer:
                     raise ValueError(f"{name} must be finite and positive")
                 self.direct_opd_arm_config[name] = value
             static_config = OmegaConf.to_container(self.config, resolve=True)
+            measure = static_config["actor_rollout_ref"].pop("opd_perf_metrics", False)
             registered = self.direct_opd_arm_config
             training_seed = rollout.get("seed", 0)
             if default_model_root:
@@ -884,7 +904,7 @@ class RayPPOTrainer:
                     dataset=datasets, resolved_settings=training_settings(self.config),
                 )
             self.direct_opd_training = DenseTraining(
-                self, registered, (static_config, registered, admission), admission=admission
+                self, registered, (static_config, registered, admission), admission=admission, measure=measure
             )
             print(f"Dense Teacher scoring contract: {registered['contract']}")
             if schedule is not None:
@@ -933,6 +953,7 @@ class RayPPOTrainer:
         from verl.trainer.main_ppo import create_rl_dataset, create_rl_sampler
 
         val_only = self.config.trainer.get("val_only", False)
+        validate = need_validation(self.config)
         if not val_only and train_dataset is None:
             train_dataset = create_rl_dataset(
                 self.config.data.train_files,
@@ -941,7 +962,7 @@ class RayPPOTrainer:
                 self.processor,
                 max_samples=self.config.data.get("train_max_samples", -1),
             )
-        if val_dataset is None:
+        if validate and val_dataset is None:
             val_dataset = create_rl_dataset(
                 self.config.data.val_files,
                 self.config.data,
@@ -972,18 +993,20 @@ class RayPPOTrainer:
                 sampler=train_sampler,
             )
 
-        val_batch_size = self.config.data.val_batch_size
-        if val_batch_size is None:
-            val_batch_size = len(self.val_dataset)
-        self.val_dataloader = StatefulDataLoader(
-            dataset=self.val_dataset,
-            batch_size=val_batch_size,
-            num_workers=num_workers,
-            shuffle=self.config.data.get("validation_shuffle", True),
-            drop_last=False,
-            collate_fn=collate_fn,
-        )
-        assert len(self.val_dataloader) >= 1, "Validation dataloader is empty!"
+        self.val_dataloader = None
+        if validate:
+            val_batch_size = self.config.data.val_batch_size
+            if val_batch_size is None:
+                val_batch_size = len(self.val_dataset)
+            self.val_dataloader = StatefulDataLoader(
+                dataset=self.val_dataset,
+                batch_size=val_batch_size,
+                num_workers=num_workers,
+                shuffle=self.config.data.get("validation_shuffle", True),
+                drop_last=False,
+                collate_fn=collate_fn,
+            )
+            assert len(self.val_dataloader) >= 1, "Validation dataloader is empty!"
         if val_only:
             self.total_training_steps = 0
             return
@@ -1507,6 +1530,11 @@ class RayPPOTrainer:
                     cfg = OmegaConf.merge(self.config.reward_model, {"model": {
                         "path": snapshot["model"], "input_tokenizer": None, "use_remove_padding": False,
                     }, "ulysses_sequence_parallel_size": 1})
+                    with open_dict(cfg):
+                        if self.direct_opd_arm_config.get("teacher_response_projection", False):
+                            cfg.opd_response_projection = True
+                        if self.direct_opd_arm_config.get("teacher_resident", False):
+                            cfg.opd_resident = True
                     self.resource_pool_to_cls[resource_pool][worker_role(pair, side)] = RayClassWithInitArgs(
                         self.role_worker_mapping[Role.RewardModel], config=cfg,
                     )
@@ -1514,6 +1542,9 @@ class RayPPOTrainer:
                 teacher_ref_reward_model_cfg = OmegaConf.merge(
                     self.config.reward_model, self.config.teacher_ref_reward_model
                 )
+                with open_dict(teacher_ref_reward_model_cfg):
+                    if self.direct_opd_arm_config and self.direct_opd_arm_config.get("teacher_resident", False):
+                        teacher_ref_reward_model_cfg.opd_resident = True
                 teacher_ref_rm_cls = RayClassWithInitArgs(
                     self.role_worker_mapping[Role.RewardModel], config=teacher_ref_reward_model_cfg
                 )
@@ -1897,6 +1928,7 @@ class RayPPOTrainer:
         )
         next_step_profile = False
 
+        step_started = perf_counter()
         for epoch in range(self.config.trainer.total_epochs):
             for batch_dict in self.train_dataloader:
                 metrics = {}
@@ -1941,8 +1973,11 @@ class RayPPOTrainer:
                         else:
                             gen_batch_output = self.async_rollout_manager.generate_sequences(gen_batch_output)
 
-                        timing_raw.update(gen_batch_output.meta_info["timing"])
-                        gen_batch_output.meta_info.pop("timing", None)
+                        timing_raw.update(gen_batch_output.meta_info.pop("timing"))
+                        metrics.update(reduce_metrics(gen_batch_output.meta_info.pop("metrics", {})))
+                        finish_reasons = gen_batch_output.non_tensor_batch.get("generation_finish_reason")
+                        if finish_reasons is not None and len(finish_reasons):
+                            metrics["response_length/finish_length_ratio"] = float(np.mean(finish_reasons == "length"))
 
                     if self.config.algorithm.adv_estimator == AdvantageEstimator.REMAX:
                         if self.reward_fn is None:
@@ -1999,21 +2034,26 @@ class RayPPOTrainer:
                         if not self.direct_opd_training.can_score(batch):
                             print(f"Next Dense batch exceeds token cap at {self.direct_opd_training.committed_tokens}")
                             return
-                        batch = batch.union(self.actor_rollout_wg.compute_log_prob(batch))
-                        rewards = self.direct_opd_training.score(
-                            batch, self.direct_opd_teacher_adapters, self.direct_opd_teacher_groups, self.global_steps,
-                        )
+                        with marked_timer("direct_opd_student_log_prob", timing_raw):
+                            student_output = self.actor_rollout_wg.compute_log_prob(batch)
+                            metrics.update(reduce_metrics(student_output.meta_info.pop("metrics", {})))
+                            batch = batch.union(student_output)
+                        with marked_timer("direct_opd_score", timing_raw):
+                            rewards = self.direct_opd_training.score(
+                                batch, self.direct_opd_teacher_adapters, self.direct_opd_teacher_groups, self.global_steps,
+                            )
                         risk = self.direct_opd_training.reward_risk_diagnostics
                         if self.global_steps == 1 and risk:
                             # The first on-policy batch was scored before the first Actor update.
                             logger.log(data=risk, step=0)
                         else:
                             metrics.update(risk)
-                        for key, value in rewards.items():
-                            batch.batch[key] = value.to(batch.batch["student_top_k_log_probs"].device)
-                        valid_rewards = batch.batch["rm_scores"][batch.batch["response_mask"].bool()]
-                        metrics["delta_opd/weighted_reward_mean"] = valid_rewards.mean().item()
-                        del valid_rewards
+                        with marked_timer("direct_opd_attach_rewards", timing_raw):
+                            for key, value in rewards.items():
+                                batch.batch[key] = value.to(batch.batch["student_top_k_log_probs"].device)
+                            valid_rewards = batch.batch["rm_scores"][batch.batch["response_mask"].bool()]
+                            metrics["delta_opd/weighted_reward_mean"] = valid_rewards.mean().item()
+                            del valid_rewards
                     with marked_timer("reward", timing_raw, color="yellow"):
                         # compute reward model score
                         if self.use_rm and "rm_scores" not in batch.batch.keys():
@@ -2379,6 +2419,7 @@ class RayPPOTrainer:
                                 ref_log_prob = self.ref_policy_wg.compute_ref_log_prob(batch)
                             else:
                                 ref_log_prob = self.actor_rollout_wg.compute_ref_log_prob(batch)
+                            metrics.update(reduce_metrics(ref_log_prob.meta_info.pop("metrics", {})))
                             batch = batch.union(ref_log_prob)
                         if self.direct_opd_training is not None:
                             old_log_probs = batch.batch["old_log_probs"]
@@ -3429,6 +3470,7 @@ class RayPPOTrainer:
                                 actor_config.kl_loss_coef = step_kl_coef
                                 metrics["training/effective_student_tokens"] = self.direct_opd_training.committed_tokens
                                 metrics.update(self.direct_opd_training.diagnostics)
+                                metrics.update(self.direct_opd_training.research_metrics)
                             else:
                                 actor_output = self.actor_rollout_wg.update_actor(batch)
                         actor_output_metrics = reduce_metrics(actor_output.meta_info["metrics"])
@@ -3526,7 +3568,24 @@ class RayPPOTrainer:
                 if isinstance(self.train_dataloader.sampler, AbstractCurriculumSampler):
                     self.train_dataloader.sampler.update(batch=batch)
 
-                # TODO: make a canonical logger that supports various backend
+                # Measure successive steps at the same boundary, including dataloading, checkpoint and validation.
+                now = perf_counter()
+                metrics["timing_s/step_wall"] = now - step_started
+                metrics["perf/wall_tokens_per_s_per_gpu"] = (
+                    metrics["perf/total_num_tokens"] / (metrics["timing_s/step_wall"] * n_gpus)
+                )
+                step_started = now
+                if self.config.actor_rollout_ref.get("opd_perf_metrics", False):
+                    perf = {
+                        key: float(value) for key, value in metrics.items()
+                        if key.startswith(("timing_s/", "memory/", "perf/wall_", "perf/total_num_tokens", "response_length/"))
+                    }
+                    # A timed validation call alone does not prove that avg@32 was produced.
+                    if "testing" in timing_raw:
+                        perf["validation/has_avg32"] = any(
+                            key.startswith("val/") and key.endswith("/avg@32") for key in metrics
+                        )
+                    print("OPD_PERF " + json.dumps({"step": self.global_steps, **perf}, sort_keys=True))
                 logger.log(data=metrics, step=self.global_steps)
 
                 progress_bar.update(1)

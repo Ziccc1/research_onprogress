@@ -115,8 +115,8 @@ def default_training_config(
         "rpc_timeout": 120,
         "rpc_batch_size": 16,
         "teacher_micro_batch_size": 1,
-        "teacher_rpc_sequences_per_rank": 8,
-        "teacher_forward_token_budget": 8192,
+        "teacher_rpc_sequences_per_rank": 64,
+        "teacher_forward_token_budget": 32768,
         "teacher_logit_chunk_size": 64,
     }
     if arm == "SOFT_TOKENWISE_EIR":
@@ -147,6 +147,25 @@ def default_training_config(
     if arm in CONTROLLED_KL_ARMS:
         config["half_reward_kl_schedule"] = True
     return config
+
+
+def configure_teacher_runtime(registered, config, *, max_trajectory):
+    for key in ("max_input_tokens", "forward_token_budget", "rpc_sequences_per_rank", "logit_chunk_size"):
+        name = "max_input_tokens" if key == "max_input_tokens" else f"teacher_{key}"
+        value = config.get(f"opd_teacher_{key}", registered[name])
+        if type(value) is not int or value < 1:
+            raise ValueError(f"Require a positive integer for {name}")
+        registered[name] = value
+
+    for key in ("response_projection", "resident", "reuse_inputs"):
+        if config.get(f"opd_teacher_{key}", False):
+            registered[f"teacher_{key}"] = True
+
+    if max_trajectory > min(registered["max_input_tokens"], registered["teacher_forward_token_budget"]):
+        raise ValueError(
+            f"Teacher must fit one trajectory of {max_trajectory} tokens in both max_input_tokens "
+            "and teacher_forward_token_budget"
+        )
 
 
 def read_config(filename, *, arm):

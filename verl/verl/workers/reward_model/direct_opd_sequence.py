@@ -83,7 +83,9 @@ def sequence_inputs(rollout, max_input_tokens, *, include_sampled_action=False):
 
 
 @torch.no_grad()
-def score_teacher_sequences(model, inputs, *, device, token_budget, logit_chunk_size, vocab_size):
+def score_teacher_sequences(
+    model, inputs, *, device, token_budget, logit_chunk_size, vocab_size, project_response_only=False,
+):
     """Forward each sequence once, then gather valid response rows in bounded FP32 chunks."""
     ids = inputs["input_ids"].to(device)
     attention = inputs["attention_mask"].to(device)
@@ -103,16 +105,37 @@ def score_teacher_sequences(model, inputs, *, device, token_budget, logit_chunk_
         rows = rows.to(device)
         local_ids = ids[rows, :width]
         bad_input = (local_ids < 0) | (local_ids >= vocab_size)
+        local_predictors = predictors[rows]
+        coords = (local_predictors >= 0).nonzero()
+        model_inputs = dict(
+            input_ids=local_ids.masked_fill(bad_input, 0), attention_mask=attention[rows, :width].long(),
+            position_ids=positions[rows, :width], use_cache=False,
+        )
         with torch.autocast(device_type=device_type, dtype=torch.bfloat16, enabled=device_type == "cuda"):
-            logits = model(
-                input_ids=local_ids.masked_fill(bad_input, 0), attention_mask=attention[rows, :width].long(),
-                position_ids=positions[rows, :width], use_cache=False,
-            ).logits
+            if project_response_only:
+                local, time = coords.unbind(-1)
+                target = candidates[rows[local], time]
+                in_vocab = (target >= 0) & (target < vocab_size)
+                safe_targets = target.masked_fill(~in_vocab, 0)
+                output = model(
+                    **model_inputs,
+                    opd_projection=(local, local_predictors[local, time], safe_targets[:, 0], safe_targets,
+                                    safe_targets.shape[-1], 1.0, False, logit_chunk_size),
+                )
+            else:
+                logits = model(**model_inputs).logits
+        if project_response_only:
+            bad_prefixes = bad_input.cumsum(-1) > 0
+            selected = output.candidate_log_probs
+            status = torch.where(in_vocab, torch.where(selected.isfinite(), OK, NONFINITE), CANDIDATE_RANGE)
+            status = status.masked_fill(bad_prefixes[local, local_predictors[local, time], None], PREFIX_RANGE)
+            failures[rows[local], time] = status.to(torch.uint8)
+            scores[rows[local], time] = selected.masked_fill(status != OK, float("nan"))
+            continue
         if logits.ndim != 3 or logits.shape[:2] != local_ids.shape:
             raise ValueError("Unexpected Teacher model logits layout")
-        local_predictors = predictors[rows]
         bad_prefixes = bad_input.cumsum(-1) > 0
-        for coords in (local_predictors >= 0).nonzero().split(logit_chunk_size):
+        for coords in coords.split(logit_chunk_size):
             if not coords.numel():
                 continue
             local, time = coords.unbind(-1)
@@ -136,6 +159,7 @@ class SequenceReply:
     input_digest: str
     scores: torch.Tensor
     failures: torch.Tensor
+    memory: dict[str, float] | None = None
 
 
 class SequenceScoringError(ValueError):
@@ -152,17 +176,10 @@ def _compact_rpc_tensor(tensor):
     return tensor.clone(memory_format=torch.contiguous_format)
 
 
-def score_teacher_route(inputs, rollout, group, *, pair, side, revision, config, report, transport):
-    count = len(rollout.response_mask)
-    ranks = group.world_size
-    if ranks < 1 or count % ranks:
-        raise SequenceScoringError(pair, side, "TEACHER_SHARD_LAYOUT", "Batch must divide evenly across ranks")
-    candidates = inputs["candidate_ids"]
-    scores = torch.full_like(candidates, float("nan"), dtype=torch.float32)
-    failures = torch.full_like(scores, MISSING, dtype=torch.uint8)
-    report[pair, side] = (scores, failures)
-    rows_per_rpc = ranks * config["teacher_rpc_sequences_per_rank"]
-    settings = (revision, config["teacher_forward_token_budget"], config["teacher_logit_chunk_size"])
+def prepare_teacher_shards(inputs, ranks, sequences_per_rank, *, put=None):
+    """Prepare immutable RPC inputs and the expected exact digest for each rank."""
+    count = len(inputs["row_ids"])
+    rows_per_rpc = ranks * sequences_per_rank
     for start in range(0, count, rows_per_rpc):
         end = min(count, start + rows_per_rpc)
         # Bound the physical input width by the longest trajectory in this dispatch, shared by all ranks.
@@ -175,7 +192,29 @@ def score_teacher_route(inputs, rollout, group, *, pair, side, revision, config,
             {name: _compact_rpc_tensor(value) for name, value in zip(chunk, values, strict=True)}
             for values in zip(*(value.chunk(ranks) for value in chunk.values()), strict=True)
         ]
-        expected = [dense_payload_digest(shard, INPUT_FIELDS) for shard in shards]
+        digests = [dense_payload_digest(shard, INPUT_FIELDS) for shard in shards]
+        row_ids = [shard["row_ids"] for shard in shards]
+        yield start, end, row_ids, [put(shard) for shard in shards] if put else shards, digests
+
+
+def score_teacher_route(
+    inputs, rollout, group, *, pair, side, revision, config, report, transport, perf=None, prepared=None,
+):
+    count = len(rollout.response_mask)
+    ranks = group.world_size
+    if ranks < 1 or count % ranks:
+        raise SequenceScoringError(pair, side, "TEACHER_SHARD_LAYOUT", "Batch must divide evenly across ranks")
+    candidates = inputs["candidate_ids"]
+    scores = torch.full_like(candidates, float("nan"), dtype=torch.float32)
+    failures = torch.full_like(scores, MISSING, dtype=torch.uint8)
+    report[pair, side] = (scores, failures)
+    settings = (revision, config["teacher_forward_token_budget"], config["teacher_logit_chunk_size"])
+    if perf is not None:
+        settings += (True,)
+    batches = prepared if prepared is not None else prepare_teacher_shards(
+        inputs, ranks, config["teacher_rpc_sequences_per_rank"],
+    )
+    for start, end, row_ids, shards, expected in batches:
         deadline = monotonic() + config["rpc_timeout"]
         try:
             refs = group.score_direct_opd_sequences(shards, [settings] * ranks)
@@ -197,7 +236,7 @@ def score_teacher_route(inputs, rollout, group, *, pair, side, revision, config,
                 )
             ref = ready[0]
             rank = pending.pop(ref)
-            rows = shards[rank]["row_ids"]
+            rows = row_ids[rank]
             bounds = (int(rows[0]), int(rows[-1]) + 1)
             try:
                 reply = transport.get(ref, timeout=max(0, deadline - monotonic()))
@@ -211,6 +250,9 @@ def score_teacher_route(inputs, rollout, group, *, pair, side, revision, config,
             if monotonic() >= deadline:
                 raise SequenceScoringError(pair, side, "TEACHER_RPC_TIMEOUT", "Reply exceeded deadline",
                                            rank=rank, rows=bounds)
+            if perf is not None:
+                for key, value in (reply.memory or {}).items():
+                    perf[key] = max(perf.get(key, 0.0), value)
             scores[rows], failures[rows] = reply.scores, reply.failures
         # The optional sampled-action column is diagnostic. Out-of-vocabulary
         # samples remain NaN for coverage accounting and never feed the loss.

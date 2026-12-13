@@ -61,7 +61,12 @@ GRPO_OUTCOME_WEIGHT=${GRPO_OUTCOME_WEIGHT:-1.0}
 MAX_PROMPT_LENGTH=${MAX_PROMPT_LENGTH:-1024}
 MAX_RESP_LENGTH=${MAX_RESP_LENGTH:-2048}
 MAX_VAL_RESP_LENGTH=${MAX_VAL_RESP_LENGTH:-32768}
-MAX_MODEL_LEN=${MAX_MODEL_LEN:-$(( MAX_RESP_LENGTH + MAX_PROMPT_LENGTH > MAX_VAL_RESP_LENGTH + MAX_PROMPT_LENGTH ? MAX_RESP_LENGTH + MAX_PROMPT_LENGTH : MAX_VAL_RESP_LENGTH + MAX_PROMPT_LENGTH ))}
+TRAIN_CONTEXT=$((MAX_PROMPT_LENGTH + MAX_RESP_LENGTH))
+DEFAULT_MODEL_LEN=$((MAX_PROMPT_LENGTH + (MAX_RESP_LENGTH > MAX_VAL_RESP_LENGTH ? MAX_RESP_LENGTH : MAX_VAL_RESP_LENGTH)))
+if [ "${OPD_OFFLINE_VALIDATION:-False}" = "True" ]; then
+  DEFAULT_MODEL_LEN=$TRAIN_CONTEXT
+fi
+MAX_MODEL_LEN=${MAX_MODEL_LEN:-$DEFAULT_MODEL_LEN}
 MINI_BATCH_SIZE=${MINI_BATCH_SIZE:-128}
 PPO_MICRO_BATCH_SIZE_PER_GPU=${PPO_MICRO_BATCH_SIZE_PER_GPU:-1}
 TEMPERATURE=${TEMPERATURE:-1.0}
@@ -86,6 +91,9 @@ ADAPTIVE_KL_LOSS_EPS=${ADAPTIVE_KL_LOSS_EPS:-0.01}
 ADAPTIVE_KL_LOSS_MIN_COEF=${ADAPTIVE_KL_LOSS_MIN_COEF:-0.5}
 ADAPTIVE_KL_LOSS_MAX_COEF=${ADAPTIVE_KL_LOSS_MAX_COEF:-2.5}
 MODEL_DTYPE=${MODEL_DTYPE:-fp32}
+TEACHER_MODEL_DTYPE=${TEACHER_MODEL_DTYPE:-${MODEL_DTYPE}}
+TEACHER_FSDP_STRATEGY=${TEACHER_FSDP_STRATEGY:-fsdp}
+CALCULATE_ROLLOUT_LOG_PROBS=${CALCULATE_ROLLOUT_LOG_PROBS:-False}
 LOSS_AGG_MODE=${LOSS_AGG_MODE:-token-mean}
 PARALLEL_SIZE=${PARALLEL_SIZE:-1}
 OPTIM_LR=${OPTIM_LR:-1e-6}
@@ -106,6 +114,13 @@ LOG_VAL_GENERATIONS=${LOG_VAL_GENERATIONS:-2}
 VAL_N=${VAL_N:-32}
 SAVE_FREQ=${SAVE_FREQ:-20}
 TEST_FREQ=${TEST_FREQ:-20}
+if [ "${OPD_OFFLINE_VALIDATION:-False}" = "True" ]; then
+  if [[ "$VAL_ONLY" != [fF][aA][lL][sS][eE] || "$VAL_BEFORE_TRAIN" != [fF][aA][lL][sS][eE] ]] || (( SAVE_FREQ < 1 )); then
+    echo "Offline validation requires checkpointing and a training-only launcher." >&2
+    exit 2
+  fi
+  TEST_FREQ=0
+fi
 TOTAL_EPOCHS=${TOTAL_EPOCHS:-2}
 TOTAL_TRAINING_STEPS=${TOTAL_TRAINING_STEPS:-300}
 IS_PLOT=${IS_PLOT:-True}
@@ -122,6 +137,23 @@ fi
 JS_LADDER_START_PERCENT=${BASH_REMATCH[1]}
 JS_LADDER_END_PERCENT=${BASH_REMATCH[3]}
 
+if [ "${OPD_LONG_CONTEXT:-False}" = "True" ]; then
+  if [ -z "${DIRECT_OPD_DEFAULT_MODEL_ROOT:-}" ] || [[ ! "${OPD_HEAD_CHUNK_ROWS:-}" =~ ^[1-9][0-9]*$ ]]; then
+    echo "Set a positive OPD_HEAD_CHUNK_ROWS with Multi-Direct-OPD.sh to enable long-context training." >&2
+    exit 2
+  fi
+  PPO_MAX_TOKEN_LEN_PER_GPU=${PPO_MAX_TOKEN_LEN_PER_GPU:-$TRAIN_CONTEXT}
+  ROLLOUT_LOG_PROB_MAX_TOKEN_LEN_PER_GPU=${ROLLOUT_LOG_PROB_MAX_TOKEN_LEN_PER_GPU:-$(( TRAIN_CONTEXT > 16384 ? TRAIN_CONTEXT : 16384 ))}
+  REF_LOG_PROB_MAX_TOKEN_LEN_PER_GPU=${REF_LOG_PROB_MAX_TOKEN_LEN_PER_GPU:-$ROLLOUT_LOG_PROB_MAX_TOKEN_LEN_PER_GPU}
+  OPD_TEACHER_MAX_INPUT_TOKENS=${OPD_TEACHER_MAX_INPUT_TOKENS:-$TRAIN_CONTEXT}
+  OPD_TEACHER_FORWARD_TOKEN_BUDGET=${OPD_TEACHER_FORWARD_TOKEN_BUDGET:-$TRAIN_CONTEXT}
+  for budget in "$PPO_MAX_TOKEN_LEN_PER_GPU" "$ROLLOUT_LOG_PROB_MAX_TOKEN_LEN_PER_GPU" "$REF_LOG_PROB_MAX_TOKEN_LEN_PER_GPU" "$MAX_MODEL_LEN"; do
+    if (( budget < TRAIN_CONTEXT )); then
+      echo "Actor, Reference and rollout budgets must cover $TRAIN_CONTEXT tokens." >&2
+      exit 2
+    fi
+  done
+fi
 PPO_MAX_TOKEN_LEN_PER_GPU=${PPO_MAX_TOKEN_LEN_PER_GPU:-4096}
 ROLLOUT_LOG_PROB_MAX_TOKEN_LEN_PER_GPU=${ROLLOUT_LOG_PROB_MAX_TOKEN_LEN_PER_GPU:-16384}
 REF_LOG_PROB_MAX_TOKEN_LEN_PER_GPU=${REF_LOG_PROB_MAX_TOKEN_LEN_PER_GPU:-16384}
@@ -130,6 +162,10 @@ mkdir -p "${LOG_ROOT}" "${CHECKPOINT_DIR}" "${OUTPUTS_DIR}/validation_log"
 
 VLLM_ENGINE_OVERRIDES=()
 DIRECT_OPD_OVERRIDES=()
+if [ "${OPD_LOCAL_RAY:-False}" = "True" ]; then
+  MANAGE_RAY=False
+  DIRECT_OPD_OVERRIDES+=(++ray_kwargs.ray_init.address=local)
+fi
 if [ "${DIRECT_OPD_PRINT_SETTINGS:-False}" = "True" ]; then
   DIRECT_OPD_OVERRIDES+=(+direct_opd_print_settings=True)
   MANAGE_RAY=False
@@ -170,6 +206,31 @@ if [ "${DIRECT_OPD_EVAL:-False}" = "True" ]; then
     DIRECT_OPD_OVERRIDES+=(+direct_opd_eval_frozen_checkpoint="$EVALUATION_FROZEN_CHECKPOINT"
       +direct_opd_eval_frozen_checkpoint_sha256="${EVALUATION_FROZEN_CHECKPOINT_SHA256:-}")
   fi
+fi
+for name in MAX_INPUT_TOKENS FORWARD_TOKEN_BUDGET RPC_SEQUENCES_PER_RANK LOGIT_CHUNK_SIZE; do
+  variable="OPD_TEACHER_${name}"
+  if [ -n "${!variable:-}" ]; then
+    key=$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')
+    DIRECT_OPD_OVERRIDES+=("+opd_teacher_${key}=${!variable}")
+  fi
+done
+if [ "${OPD_TEACHER_RESPONSE_PROJECTION:-False}" = "True" ]; then
+  DIRECT_OPD_OVERRIDES+=(+opd_teacher_response_projection=True)
+fi
+if [ "${OPD_TEACHER_REUSE_INPUTS:-False}" = "True" ]; then
+  DIRECT_OPD_OVERRIDES+=(+opd_teacher_reuse_inputs=True)
+fi
+if [ "${OPD_ROLLOUT_BF16_SYNC:-False}" = "True" ]; then
+  DIRECT_OPD_OVERRIDES+=(+actor_rollout_ref.opd_rollout_bf16_sync=True)
+fi
+if [ "${OPD_TEACHER_RESIDENT:-False}" = "True" ]; then
+  DIRECT_OPD_OVERRIDES+=(+opd_teacher_resident=True)
+fi
+if [ -n "${OPD_HEAD_CHUNK_ROWS:-}" ]; then
+  DIRECT_OPD_OVERRIDES+=(+actor_rollout_ref.opd_head_chunk_rows="${OPD_HEAD_CHUNK_ROWS}")
+fi
+if [ "${OPD_PERF_METRICS:-False}" = "True" ]; then
+  DIRECT_OPD_OVERRIDES+=(+actor_rollout_ref.opd_perf_metrics=True)
 fi
 if [ -n "${ROLLOUT_SEED:-}" ]; then
   DIRECT_OPD_OVERRIDES+=(++actor_rollout_ref.rollout.seed="${ROLLOUT_SEED}")
@@ -270,22 +331,23 @@ set +e
   actor_rollout_ref.rollout.val_kwargs.temperature=0.7 \
   actor_rollout_ref.rollout.val_kwargs.top_p=0.95 \
   actor_rollout_ref.rollout.repetition_penalty="${REPETITION_PENALTY}" \
-  actor_rollout_ref.rollout.calculate_log_probs=True \
+  actor_rollout_ref.rollout.calculate_log_probs="${CALCULATE_ROLLOUT_LOG_PROBS}" \
   actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=1 \
   reward_model.enable="${REWARD_MODEL_ENABLE}" \
+  reward_model.strategy="${TEACHER_FSDP_STRATEGY}" \
   +reward_model.reward_kwargs.enable_format_reward=False \
   reward_model.model.path="${REWARD_MODEL_PATH}" \
   reward_model.model.input_tokenizer=null \
   reward_model.model.use_remove_padding=True \
   reward_model.model.fsdp_config.param_offload=False \
-  +reward_model.model.dtype="${MODEL_DTYPE}" \
+  +reward_model.model.dtype="${TEACHER_MODEL_DTYPE}" \
   reward_model.micro_batch_size_per_gpu=24 \
   +teacher_ref_reward_model.enable="${TEACHER_REF_REWARD_MODEL_ENABLE}" \
   +teacher_ref_reward_model.model.path="${TEACHER_REF_MODEL_PATH}" \
   +teacher_ref_reward_model.model.input_tokenizer=null \
   +teacher_ref_reward_model.model.use_remove_padding=True \
   +teacher_ref_reward_model.model.fsdp_config.param_offload=False \
-  +teacher_ref_reward_model.model.dtype="${MODEL_DTYPE}" \
+  +teacher_ref_reward_model.model.dtype="${TEACHER_MODEL_DTYPE}" \
   +teacher_ref_reward_model.micro_batch_size_per_gpu=24 \
   custom_reward_function.path="${REPO_ROOT}/verl/verl/utils/reward_score/ttrl_math/__init__.py" \
   custom_reward_function.name=reward_func \
@@ -305,7 +367,7 @@ set +e
   trainer.default_local_dir="${CHECKPOINT_DIR}" \
   trainer.is_plot="${IS_PLOT}" \
   "${VLLM_ENGINE_OVERRIDES[@]}" \
-  "${DIRECT_OPD_OVERRIDES[@]}" \
+  ${DIRECT_OPD_OVERRIDES[@]+"${DIRECT_OPD_OVERRIDES[@]}"} \
   2>&1 | tee -a "${TRAIN_LOG}"
 STATUS=${PIPESTATUS[0]}
 set -e
