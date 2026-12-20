@@ -1,0 +1,20 @@
+{
+  "run_id": "eir-mc-001",
+  "model_root": "models",
+  "models": {},
+  "train": "datasets/train/skywork-or1-math-dapo-original.parquet",
+  "eval_dir": "eval",
+  "output": "outputs/eir_mc",
+  "gpus": 8,
+  "memory": 0.85,
+  "batch": 64,
+  "score_batch": 4,
+  "seed": 42,
+  "pool": 512,
+  "pool_max": 1024,
+  "hours": null,
+  "reserve_minutes": 60,
+  "wait_minutes": 180,
+  "disk_gb": 5,
+  "extend": "auto"
+}
