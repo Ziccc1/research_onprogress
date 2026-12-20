@@ -15,6 +15,5 @@
   "hours": null,
   "reserve_minutes": 60,
   "wait_minutes": 180,
-  "disk_gb": 5,
-  "extend": "auto"
+  "disk_gb": 5
 }

@@ -77,7 +77,7 @@ MC 完成后，在保留原始 `manifest.json` 和 `report/counts.json` 的机�
 python3 scripts/analyze_conflict_flip_mc.py
 ```
 
-输出为 MC 运行目录下的 `alignment/alignment.csv` 和 `alignment/alignment.json`。脚本将 Student 原顺序的 gap 转到 J 偏好的 A 减 B，按题计算 `p_A p_B / (p_A + p_B) × Δr_avg × (Q_A − Q_B)`。主结果看随机冲突层 S17，另报 S4 和强冲突层。仅用完整批次，沿用 MC 的 32/64 次口径。按题配对 bootstrap 3000 次，少于 5 题只报均值。正值表示 AVG 方向的局部一阶收益为正，训练效果仍需和 AVG 实测比较。
+输出为 MC 运行目录下的 `alignment/alignment.csv` 和 `alignment/alignment.json`。脚本将 Student 原顺序的 gap 转到 J 偏好的 A 减 B，按题计算 `p_A p_B / (p_A + p_B) × Δr_avg × (Q_A − Q_B)`。主结果看随机冲突层 S17，另报 S4 和强冲突层。仅用完整批次，沿用 MC 报告中每臂的实际目标次数（当前为 16 次）。按题配对 bootstrap 3000 次，少于 5 题只报均值。正值表示 AVG 方向的局部一阶收益为正，训练效果仍需和 AVG 实测比较。
 
 ### 三教师几何统计
 

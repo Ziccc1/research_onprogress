@@ -202,12 +202,11 @@ def workflow(ctx, toks, items, factory=Fleet):
             build(ctx, fleet, items, toks)
         ctx.mid, manifest = verify(ctx, toks, items)
         batches = manifest["batches"]
-        seeds = [seed(c["seed"], k) for b in batches for *_, k in tasks(b, MC, 0, 2 * c["n"])]
+        seeds = [seed(c["seed"], k) for b in batches for *_, k in tasks(b, MC, 0, c["n"])]
         require(len(seeds) == len(set(seeds)), "seed collision")
         estimate = benchmark(ctx, fleet, batches)
         plan = schedule(ctx, estimate, batches)
         ctx.log(f"plan {plan['count']}/{len(batches)} batches")
-        started = time.time()
         for b in batches[: plan["count"]]:
             ctx.tick("base")
             run_mc(ctx, fleet, b, 0, c["n"])
@@ -220,32 +219,6 @@ def workflow(ctx, toks, items, factory=Fleet):
                 require(verify(ctx, toks, items)[0] == ctx.mid, "smoke replay failed")
                 require(not run_mc(ctx, fleet, b, 0, c["n"]), "smoke repeated a completed generation")
         all_base = plan["count"] == len(batches) and not any(manifest["selection"]["shortfall"])
-        extra_cost = (
-            1.3 * max(time.time() - started, estimate["per_arm"] * 2 * c["n"] * ctx.positions) + estimate["load"]
-        )
-        decision = root / "extension.json"
-        if not decision.exists() or not read(decision)["go"]:
-            enabled = c["extend"] is True or (c["extend"] == "auto" and ctx.deadline is not None)
-            save(
-                decision,
-                {
-                    "manifest": ctx.mid,
-                    "go": enabled and all_base and extra_cost < ctx.left(),
-                    "seconds": extra_cost,
-                },
-            )
-        extra = read(decision)
-        require(extra["manifest"] == ctx.mid, "extension manifest mismatch")
-        if extra["go"]:
-            for b in batches:
-                ctx.tick("extra")
-                run_mc(ctx, fleet, b, c["n"], 2 * c["n"])
-                require(
-                    all(
-                        (root / "samples" / (k + ".json.gz")).exists() for *_, k in tasks(b, MC, c["n"], 2 * c["n"])
-                    ),
-                    "incomplete extension",
-                )
         reason = ""
     except Stop:
         reason = "stopped"

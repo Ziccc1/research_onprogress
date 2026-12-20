@@ -126,6 +126,22 @@ class Contract(unittest.TestCase):
                 with self.assertRaises(Invalid):
                     config(args)
 
+    def test_fixed_four_model_budget(self):
+        from .common import tasks
+
+        with tempfile.TemporaryDirectory() as t:
+            local = Path(t) / "local.json"
+            save(local, {"extend": "auto", "hours": 48})
+            c = config(SimpleNamespace(config=local, smoke=False))
+        self.assertEqual((c["n"], c["pilot"], c["batches"]), (16, 8, 8))
+        self.assertFalse(c["protocol"]["extend"])
+        self.assertEqual(MC, ("BJ", "BQ", "S17", "S4"))
+        points = [{"id": str(i), "pos": 3} for i in range(80)]
+        pilot = {k for *_, k in tasks(points[:10], MC, 0, c["pilot"])}
+        full = {k for *_, k in tasks(points, MC, 0, c["n"])}
+        self.assertTrue(pilot < full)
+        self.assertEqual((len(pilot), len(full - pilot), len(full)), (640, 9600, 10240))
+
     def test_shift(self):
         logs = {"J": [-2, -3], "BJ": [-1, -4], "Q": [-2, -3], "BQ": [-3, -3]}
         r = classify(logs, 0.3, 0.2)

@@ -43,9 +43,10 @@ def config(args):
     require(not args.config or local.is_file(), "specified --config file does not exist")
     if local.is_file():
         overrides = read(local)
+        # Accept old local files without letting a legacy "auto" setting double the fixed budget.
+        overrides.pop("extend", None)
         require(not overrides.keys() - c.keys(), "unknown local.json field")
         c.update({k: v for k, v in overrides.items() if v != defaults[k]})
-    require(type(c["extend"]) is bool or c["extend"] == "auto", "extend must be auto, true or false")
     require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}", c["run_id"]), "invalid run_id")
     require(
         (c["hours"] is None or c["hours"] > 0)
@@ -66,9 +67,18 @@ def config(args):
     require(not c["models"].keys() - paths.keys(), "unknown model role")
     paths.update(c["models"])
     held = [str(Path(c["eval_dir"]) / (p + ".parquet")) for p in EVAL]
-    c.update(paths=paths, held=held, smoke=args.smoke, n=32, pilot=8, response=MC_RESPONSE_TOKENS, batches=8)
+    c.update(
+        paths=paths,
+        held=held,
+        smoke=args.smoke,
+        n=16,
+        pilot=8,
+        response=MC_RESPONSE_TOKENS,
+        batches=8,
+        extend=False,
+    )
     if args.smoke:
-        c.update(pool=2, pool_max=4, n=2, pilot=1, response=2560, batches=1, extend=False)
+        c.update(pool=2, pool_max=4, n=2, pilot=1, response=2560, batches=1)
     c["protocol"] = dict(
         schema=1,
         **{k: c[k] for k in ("smoke", "seed", "pool", "pool_max", "response", "n", "pilot", "batches", "extend")},
