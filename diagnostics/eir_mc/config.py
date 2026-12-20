@@ -11,6 +11,7 @@ from pathlib import Path
 from .common import (
     EVAL,
     HERE,
+    MC_RESPONSE_TOKENS,
     ROOT,
     SNAP,
     VERIFIER,
@@ -65,7 +66,7 @@ def config(args):
     require(not c["models"].keys() - paths.keys(), "unknown model role")
     paths.update(c["models"])
     held = [str(Path(c["eval_dir"]) / (p + ".parquet")) for p in EVAL]
-    c.update(paths=paths, held=held, smoke=args.smoke, n=32, pilot=8, response=8192, batches=8)
+    c.update(paths=paths, held=held, smoke=args.smoke, n=32, pilot=8, response=MC_RESPONSE_TOKENS, batches=8)
     if args.smoke:
         c.update(pool=2, pool_max=4, n=2, pilot=1, response=2560, batches=1, extend=False)
     c["protocol"] = dict(

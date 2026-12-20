@@ -33,6 +33,7 @@ def module(name, path):
 VERIFIER = ROOT / "verl/verl/utils/reward_score/math_dapo.py"
 grader = module("math_dapo", VERIFIER)
 MC = ("BJ", "BQ", "S17", "S4")
+MC_RESPONSE_TOKENS = 32768  # Match MAX_VAL_RESP_LENGTH in scripts/train_s2d_opd.sh.
 TEACHERS = ("J", "BJ", "Q", "BQ")
 ROLES = (*TEACHERS, "S17", "S4")
 STUDENTS = {

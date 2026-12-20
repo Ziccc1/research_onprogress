@@ -75,6 +75,9 @@ def main():
         print("bash scripts/run_eir_mc.sh", *(x for x in sys.argv[1:] if x != "--dry-run"))
         print(f"one node, up to {c['gpus']} GPUs | S17 rollouts {c['pool']}..{c['pool_max']} | score J/BJ/Q/BQ")
         print(f"BJ BQ S17 S4 | {sites} positions × 2 × 4 × {c['n']} = {sites * 8 * c['n']} base suffixes")
+        print(
+            f"rollout limit {c['protocol']['rollout']['max_tokens']} | total MC response limit {c['response']} tokens"
+        )
         print("hours", c["hours"] or "scheduler only", "output", root)
         return 0
     if args.check:

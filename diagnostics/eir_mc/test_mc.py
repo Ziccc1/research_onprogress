@@ -138,11 +138,29 @@ class Contract(unittest.TestCase):
     def test_probabilities_and_budget(self):
         self.assertEqual(candidates([(0, 0.8), (65, 0.07), (66, 0.049)], O)[1], "probability")
         self.assertEqual(candidates([(0, 0.8), (65, 0.07), (66, 0.05)], O)[0][0][0], 65)
-        self.assertEqual(budget(3, {"x": 40}, {"x": 10000}), 8188)
+        self.assertEqual(budget(3, {"x": 40}, {"x": 65536}), 32764)
         self.assertEqual(budget(3, {"x": 40}, {"x": 46}), 2)
         pilot = {"load": 1, "per_arm": 10}
         self.assertEqual(predict(pilot, [[1]], fixture(), 1)["count"], 0)
         self.assertEqual(predict(pilot, [[1]], fixture(), float("inf"))["count"], 1)
+
+    def test_formal_validation_length_and_shared_context_limit(self):
+        cfg = config(SimpleNamespace(config=None, smoke=False))
+        self.assertEqual(cfg["protocol"]["response"], 32768)
+        self.assertEqual(cfg["protocol"]["rollout"]["max_tokens"], 2048)
+        self.assertEqual(fixture()["response"], 2560)
+        self.assertEqual(budget(2047, {"S17": 1024}, {"S17": 33792}), 30720)
+        x = item(1)
+        n = len(x["ids"])
+        stats = [top(n - 1), top(n)]
+        cfg["limits"] = dict.fromkeys(ROLES, 65536)
+        rows, _, _ = prepare(x, [88, 89], stats, T, O, MAP, cfg)
+        self.assertEqual([p["new"] for p in rows], [32767, 32766])
+        # One model's context includes the prompt. Its cap applies to both actions and all four continuers.
+        cfg["limits"]["BQ"] = 32768
+        rows, _, counts = prepare(x, [88, 89], stats, T, O, MAP, cfg)
+        self.assertEqual([p["new"] for p in rows], [32767 - n, 32766 - n])
+        self.assertEqual(counts["reduced_budget"], 2)
 
     def test_replay(self):
         x = item(1)
@@ -408,7 +426,7 @@ class Integration(unittest.TestCase):
             "post": "same",
             "dJ": 1,
             "dQ": -1,
-            "new": 8190,
+            "new": 32766,
         }
         pack = {"rows": [row], "version": "v", "n": 32, "metadata": {}}
         self.assertEqual(analyze(pack)[1]["target"], 64)

@@ -5,7 +5,7 @@ import random
 import struct
 from collections import Counter, defaultdict
 
-from .common import require, seed
+from .common import MC_RESPONSE_TOKENS, require, seed
 
 EPS = 1e-6
 LAYERS = ("random", "strong", "control")
@@ -47,7 +47,7 @@ def classify(logs, p1, p2):
     }
 
 
-def budget(pos, prompt_lengths, limits, response=8192):
+def budget(pos, prompt_lengths, limits, response=MC_RESPONSE_TOKENS):
     return min(response, min(limits[m] - n for m, n in prompt_lengths.items())) - pos - 1
 
 
