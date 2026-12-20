@@ -794,12 +794,16 @@ class RayPPOTrainer:
             if default_model_root:
                 if len(datasets) != 1:
                     raise ValueError("Direct-OPD uses one training Parquet file")
+                # Reuse the exact AVG snapshots. Keep the registry fingerprint stable for ongoing MC runs.
+                conflict_flip = arm == "JUSTRL_QUESTA_CONFLICT_FLIP"
                 self.direct_opd_arm_config = default_training_config(
-                    default_model_root, arm=arm, student_path=student_path,
+                    default_model_root, arm="JUSTRL_QUESTA" if conflict_flip else arm, student_path=student_path,
                     dataset=datasets[0], prompts=prompts, responses=rollout.n,
                     teacher_selection_interval=self.config.get("teacher_selection_interval", 20),
                     soft_pair_tau=self.config.get("soft_pair_tau", 0.2),
                 )
+                if conflict_flip:
+                    self.direct_opd_arm_config["conflict_flip"] = True
                 configure_teacher_runtime(
                     self.direct_opd_arm_config, self.config,
                     max_trajectory=self.config.data.max_prompt_length + self.config.data.max_response_length - 1,

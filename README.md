@@ -56,6 +56,29 @@ bash scripts/Multi-Direct-OPD.sh E3
 bash scripts/Multi-Direct-OPD.sh JUSTRL_DEEPSCALER
 ```
 
+### JustRL + QuestA Conflict Flip
+
+在单机 8 卡任务里启动一条新训练曲线。无需等待 MC 结果。
+
+```bash
+bash scripts/train_conflict_flip.sh
+```
+
+该命令等价于 `bash scripts/Multi-Direct-OPD.sh JUSTRL_QUESTA_CONFLICT_FLIP`。对照为 `JUSTRL_QUESTA`。沿用原模型路径、数据、学习率、batch、评测和日志配置。默认 Qwen3-1.7B、300 步、seed 42，固定 2048 回复窗口和 Adaptive KL，不使用 Critic。请沿用 AVG 作业的环境变量，避免复用其 `EXPERIMENT_NAME`、`CHECKPOINT_DIR` 或 `TRAIN_LOG`。默认实验名为 `direct_opd_JUSTRL_QUESTA_CONFLICT_FLIP_steps300_seed42`。
+
+在有效回复的普通 token 位置，从 Student Top-16 中按概率取前两个普通候选，要求二者全词表概率均 ≥ 0.05。先算原始 AVG。仅当两个教师的 post−pre log-prob 差对这两个候选给出相反排序时，将两个 AVG 值分别改为 `2μ − r`，其中 `μ = (p_a r_a + p_b r_b)/(p_a + p_b)`。均值用 FP64 计算，写回 FP32 后沿用原 Top-16 权重、损失分母和 KL 控制器。其他候选和位置保持原值。训练按严格异号判断，MC 另排除绝对 gap ≤ 1e−6 的数值平局，并要求跨模型字节映射通过。
+
+- `conflict_flip/conflict_rate` 是合格位置中的冲突比例。`changed_fraction` 是所有有效位置中实际改变的比例。`mc_near_tie_conflicts` 统计按 MC 容差会被排除的冲突。
+- `weighted_mean_max_error`、`weighted_second_moment_max_error`、`gap_reversal_max_error` 记录逐位置守恒误差。`weighted_reward_delta_l2_ratio` 度量加权奖励改变量相对 AVG 的 L2 范数，不能视为参数梯度变化。以上均在 `conflict_flip/` 下。结合 `actor/adaptive_kl_coef_after` 检查 KL 轨迹。
+
+MC 完成后，在保留原始 `manifest.json` 和 `report/counts.json` 的机器执行以下命令。可加 `--run-dir /path/to/formal`。只读取已有结果，不生成新样本。
+
+```bash
+python3 scripts/analyze_conflict_flip_mc.py
+```
+
+输出为 MC 运行目录下的 `alignment/alignment.csv` 和 `alignment/alignment.json`。脚本将 Student 原顺序的 gap 转到 J 偏好的 A 减 B，按题计算 `p_A p_B / (p_A + p_B) × Δr_avg × (Q_A − Q_B)`。主结果看随机冲突层 S17，另报 S4 和强冲突层。仅用完整批次，沿用 MC 的 32/64 次口径。按题配对 bootstrap 3000 次，少于 5 题只报均值。正值表示 AVG 方向的局部一阶收益为正，训练效果仍需和 AVG 实测比较。
+
 ### 三教师几何统计
 
 Angle 在 Student Top-16 上逐位置计算 FP32 几何量，余弦截断到 `[-1, 1]` 后求夹角，记录单位为度。任一教师的中心化奖励范数或中心化融合向量的范数不超过 `1e-6` 时，该 Pair 在该位置无效。并列时取最小 Pair ID，三组全无效时使用三教师原始奖励均值。

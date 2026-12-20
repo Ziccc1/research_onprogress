@@ -29,6 +29,7 @@ import numpy as np
 import torch
 
 from .direct_opd_config import EIR_THREE_TEACHERS, S2D_DIRECT_IDS, teacher_score_routes, worker_role
+from .direct_opd_conflict_flip import flip_conflicts, ordinary_token_mask
 from .direct_opd_metrics import (
     centered_cosine_below,
     implicit_reward_metrics,
@@ -361,6 +362,18 @@ class DenseTraining:
         self.measure = measure
         self.research_metrics = {}
         self.config = {**config, "training_seed": admission["training_seed"]} if admission else config
+        self.flip_vocabulary = None
+        if config.get("conflict_flip"):
+            if (
+                config["contract"] != S2D_DIRECT_IDS or set(config["pairs"]) != {"1", "2"}
+                or any(config.get(k) is not None for k in (
+                    "pair_schedule", "centered_cosine_threshold", "teacher_selection_interval",
+                    "tokenwise_pair_selection", "soft_pair_tau", "rq1_reward_control", "full_mean_reward_projection",
+                    "weak_to_strong_aggregation", "eir_three_teacher_mode", "half_reward_kl_schedule",
+                ))
+            ):
+                raise ValueError("Conflict Flip requires simultaneous Direct-ID JustRL + QuestA AVG")
+            self.flip_vocabulary = ordinary_token_mask(trainer.tokenizer)
         self.rq1_reward_control = config.get("rq1_reward_control")
         if self.rq1_reward_control is not None and (
             self.rq1_reward_control not in {"half", "shuffled"} or config["contract"] != S2D_DIRECT_IDS
@@ -517,6 +530,9 @@ class DenseTraining:
                         combined = combined / len(values)
                         for shift in values[1:]:
                             combined.add_(shift / len(values))
+                if self.flip_vocabulary is not None:
+                    combined, flip_metrics = flip_conflicts(rollout, pair_shifts, combined, self.flip_vocabulary)
+                    self.diagnostics.update(flip_metrics)
                 if self.eir_mode is not None:
                     combined, self.pending_eir_geometry = three_teacher_eir_reward(
                         pair_shifts, combined, select=self.eir_mode == "angle",
